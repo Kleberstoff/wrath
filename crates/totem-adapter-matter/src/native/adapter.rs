@@ -12,7 +12,7 @@
 //! 5. Mount projected endpoint Things and handle Totem bus Requests through [`AdapterApp`] /
 //!    [`totem_adapter_sdk::totem_core::Adapter`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -199,6 +199,16 @@ impl LocalPeerAddr {
     /// Returns the normalized [`SocketAddr`].
     pub fn socket_addr(self) -> SocketAddr {
         self.0
+    }
+
+    fn route_prefix(self) -> String {
+        match self.0 {
+            SocketAddr::V4(addr) => format!("{}/32", addr.ip()),
+            SocketAddr::V6(addr) => {
+                let prefix = u128::from(*addr.ip()) & (u128::MAX << 64);
+                format!("{}/64", Ipv6Addr::from(prefix))
+            }
+        }
     }
 
     /// Converts into the opaque [`PeerAddress`] used by [`MatterController`].
@@ -508,6 +518,7 @@ struct MountedEndpoint {
 #[derive(Debug, Default, Clone)]
 struct NodeStatusSnapshot {
     address: String,
+    no_route_to: Option<String>,
     vendor_id: u16,
     product_id: u16,
     vendor_name: Option<String>,
@@ -1155,6 +1166,7 @@ fn build_node_summary(
     Some(MatterNodeSummary {
         node_id: node_id.get(),
         address: snap.address.clone(),
+        no_route_to: snap.no_route_to.clone(),
         vendor_id: snap.vendor_id,
         product_id: snap.product_id,
         vendor_name: snap.vendor_name.clone(),
@@ -1466,33 +1478,8 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
 
     let (action_tx, action_rx) = mpsc::channel(MAX_INFLIGHT_REQUESTS);
 
-    {
-        let mut topo = shared.topology.write();
-        topo.nodes.clear();
-        topo.by_key.clear();
-        topo.key_by_path.clear();
-        for node_id in controller.nodes() {
-            let record = controller.record(node_id);
-            topo.nodes.insert(
-                node_id,
-                NodeStatusSnapshot {
-                    address: record
-                        .map(|r| r.address.as_str().to_string())
-                        .unwrap_or_default(),
-                    vendor_id: record.map_or(0, |r| r.vendor_id.get()),
-                    product_id: record.map_or(0, |r| r.product_id.get()),
-                    vendor_name: None,
-                    product_name: None,
-                    node_label: record.and_then(|r| r.label.clone()),
-                    reachable: controller.is_reachable(node_id),
-                    subscribed: controller.is_subscribed(node_id),
-                    supported_fabrics: None,
-                    commissioned_fabrics: None,
-                    fabrics: Vec::new(),
-                },
-            );
-        }
-    }
+    *shared.topology.write() = NativeTopology::default();
+    refresh_node_snapshots(shared, &controller, &HashMap::new(), &mut HashSet::new());
     *shared.local_addr.write() = Some(bound);
     *shared.action_tx.write() = Some(action_tx);
     *shared.initialized.lock() = Some(InitializedShell {
@@ -1566,6 +1553,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
         oneshot::Sender<Result<ControllerReply, NativeMatterError>>,
     > = HashMap::new();
     let mut pending_labels: HashMap<RequestId, Option<String>> = HashMap::new();
+    let mut blocked = HashSet::new();
     let mut projectors: HashMap<NodeId, NodeProjectionState> = HashMap::new();
     for node_id in controller.nodes() {
         let label = controller.record(node_id).and_then(|r| r.label.clone());
@@ -1592,6 +1580,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
             &mut pending,
             &mut pending_labels,
             &mut projectors,
+            &mut blocked,
             timer.as_mut(),
             &mut timer_armed,
         )
@@ -1746,7 +1735,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
         };
         process_outputs(
             outputs, now, &rt, &shared, &socket, socket_is_v6, &mut controller, &fabric_store,
-            &mut pending, &mut pending_labels, &mut projectors, timer.as_mut(), &mut timer_armed,
+            &mut pending, &mut pending_labels, &mut projectors, &mut blocked, timer.as_mut(), &mut timer_armed,
         ).await;
     }
 
@@ -1766,6 +1755,20 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
     Ok(())
 }
 
+// Return the new routability only on a transition. Keep unrelated I/O errors intact.
+fn route_change(
+    blocked: &mut HashSet<PeerAddress>, to: &PeerAddress, result: std::io::Result<usize>,
+) -> std::io::Result<Option<bool>> {
+    use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable};
+    match result {
+        Ok(_) => Ok(blocked.remove(to).then_some(true)),
+        Err(e) if matches!(e.kind(), HostUnreachable | NetworkUnreachable) => {
+            Ok(blocked.insert(to.clone()).then_some(false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_outputs(
     outputs: Vec<ControllerOutput>,
@@ -1779,6 +1782,7 @@ async fn process_outputs(
     pending: &mut HashMap<RequestId, oneshot::Sender<Result<ControllerReply, NativeMatterError>>>,
     pending_labels: &mut HashMap<RequestId, Option<String>>,
     projectors: &mut HashMap<NodeId, NodeProjectionState>,
+    blocked: &mut HashSet<PeerAddress>,
     mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
     timer_armed: &mut bool,
 ) {
@@ -1796,8 +1800,11 @@ async fn process_outputs(
             ControllerOutput::Send { to, bytes } => match LocalPeerAddr::parse_str(to.as_str()) {
                 Ok(local) => match local.wire_target(socket_is_v6) {
                     Ok(wire) => {
-                        if let Err(err) = socket.send_to(&bytes, wire).await {
-                            warn!(to = %wire, error = %err, "Matter UDP send_to failed");
+                        match route_change(blocked, &to, socket.send_to(&bytes, wire).await) {
+                            Ok(Some(false)) => warn!(%to, prefix = %local.route_prefix(), "No route to Matter peer"),
+                            Ok(Some(true)) => info!(%to, "Matter route restored"),
+                            Ok(None) => {}
+                            Err(err) => warn!(to = %wire, error = %err, "Matter UDP send_to failed"),
                         }
                     }
                     Err(err) => {
@@ -1835,6 +1842,9 @@ async fn process_outputs(
                 debug!(node = %node, "received Matter event report");
             }
             ControllerOutput::NodeStatus { node, reachable } => {
+                if reachable && controller.live_address(node).is_some_and(|to| blocked.remove(to)) {
+                    info!(%node, "Matter route restored");
+                }
                 flush_report_batches(&mut report_batches, rt, shared, projectors);
                 let projector = projectors.entry(node).or_default();
                 let facts = projector.set_node_reachable(reachable);
@@ -1906,7 +1916,7 @@ async fn process_outputs(
                         );
                     }
                 }
-                refresh_node_snapshots(shared, controller, projectors);
+                refresh_node_snapshots(shared, controller, projectors, blocked);
                 if let Some(tx) = pending.remove(&request) {
                     let _ = tx.send(result.map_err(NativeMatterError::Controller));
                 }
@@ -1928,7 +1938,7 @@ async fn process_outputs(
 
     flush_report_batches(&mut report_batches, rt, shared, projectors);
 
-    refresh_node_snapshots(shared, controller, projectors);
+    refresh_node_snapshots(shared, controller, projectors, blocked);
 
     match next_wake {
         Some(at) => {
@@ -1948,18 +1958,23 @@ fn refresh_node_snapshots(
     shared: &NativeShared,
     controller: &MatterController,
     projectors: &HashMap<NodeId, NodeProjectionState>,
+    blocked: &mut HashSet<PeerAddress>,
 ) {
+    let nodes = controller.nodes();
+    blocked.retain(|to| nodes.iter().any(|n| controller.live_address(*n) == Some(to)));
     let mut guard = shared.topology.write();
     guard.nodes.clear();
-    for node_id in controller.nodes() {
+    for node_id in nodes {
         let record = controller.record(node_id);
+        let Some(address) = controller.live_address(node_id) else { continue };
         let projector = projectors.get(&node_id);
         guard.nodes.insert(
             node_id,
             NodeStatusSnapshot {
-                address: record
-                    .map(|r| r.address.as_str().to_string())
-                    .unwrap_or_default(),
+                address: address.to_string(),
+                no_route_to: blocked.get(address)
+                    .and_then(|a| LocalPeerAddr::parse_str(a.as_str()).ok())
+                    .map(LocalPeerAddr::route_prefix),
                 vendor_id: record.map_or(0, |r| r.vendor_id.get()),
                 product_id: record.map_or(0, |r| r.product_id.get()),
                 vendor_name: projector.and_then(|p| p.vendor_name().map(str::to_string)),
@@ -2114,6 +2129,24 @@ fn emit_endpoint_fact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_route_tracks_exact_destinations_and_only_changes_on_loss_or_recovery() {
+        use std::io::ErrorKind;
+        let mut blocked = HashSet::new();
+        let peer = LocalPeerAddr::parse_str("[fd12:3456:7890:ab::42]:5566").unwrap();
+        let to = peer.to_peer_address().unwrap();
+        assert_eq!(peer.route_prefix(), "fd12:3456:7890:ab::/64");
+        assert_eq!(route_change(&mut blocked, &to, Err(ErrorKind::HostUnreachable.into())).unwrap(), Some(false));
+        assert_eq!(route_change(&mut blocked, &to, Err(ErrorKind::NetworkUnreachable.into())).unwrap(), None);
+        assert!(route_change(&mut blocked, &to, Err(ErrorKind::Interrupted.into())).is_err());
+        assert!(blocked.contains(&to));
+        assert!(!blocked.contains(&PeerAddress::new("[fd12:3456:7890:ab::42]:5540").unwrap()));
+        assert_eq!(route_change(&mut blocked, &to, Ok(1)).unwrap(), Some(true));
+        assert!(blocked.is_empty());
+        assert_eq!(route_change(&mut blocked, &to, Ok(1)).unwrap(), None);
+        assert_eq!(LocalPeerAddr::parse_str("[::ffff:192.168.1.2]:5540").unwrap().route_prefix(), "192.168.1.2/32");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn hostless_commission_retries_scoped_addresses_and_stops_on_refusal() {

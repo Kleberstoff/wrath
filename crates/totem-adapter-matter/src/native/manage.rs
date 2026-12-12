@@ -294,6 +294,8 @@ pub struct MatterFabricSummary {
 pub struct MatterNodeSummary {
     pub node_id: u64,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_route_to: Option<String>,
     pub vendor_id: u16,
     pub product_id: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
