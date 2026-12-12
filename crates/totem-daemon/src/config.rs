@@ -7301,7 +7301,7 @@ pub struct UnifiSection {
     pub request_timeout_secs: u64,
     /// Connect timeout in seconds.
     pub connect_timeout_secs: u64,
-    /// How long startup waits for the first Thing, in seconds.
+    /// How long startup waits for a valid primary console response, in seconds.
     pub startup_wait_secs: u64,
     /// Cap on one response body, in bytes.
     pub max_response_bytes: usize,
