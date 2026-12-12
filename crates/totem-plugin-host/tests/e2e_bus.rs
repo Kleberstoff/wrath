@@ -19,6 +19,34 @@ use totem_plugin_host::transport::{Reply, Transport, TransportError, Wire};
 
 const WAIT: Duration = Duration::from_secs(3);
 
+#[tokio::test]
+async fn js_can_publish_a_dated_energy_price() {
+    let derived = derive_local("wiz", &[
+        ("broadcast = true", "broadcast = false"),
+        ("plug = [\"switch\"]", "spot = [\"energy_price\"]"),
+    ]);
+    let codec = totem_plugin_host::PsychoScriptCodec::compile(r#"
+        function identify() { return [{id: "market", profile: "spot"}]; }
+        function decodeState() { return {energy_price: {
+            start: "2026-01-15T10:00:00Z", end: "2026-01-15T10:15:00Z",
+            currency: "EUR", import_price_per_kwh: -0.05, export_price_per_kwh: 0.01
+        }}; }
+        function encodeCommand() { return null; }
+    "#, &derived).unwrap();
+    let (adapter, ticks) = PluginAdapter::new(
+        derived, "0.1.0", Arc::new(codec),
+        Script::new(|_| Ok(Reply::Datagram(b"{}".to_vec()))),
+        Arc::new(MemoryKv::new()),
+        vec![totem_plugin_host::engine::Target::new("Loop", "127.0.0.1")],
+    ).unwrap().with_clock(hub::clock()).with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    ticks.tick().await;
+    ticks.tick().await;
+    let event = harness.next_fact_matching("/wiz/market", hub::schema("energy_price@1"), WAIT).await.unwrap();
+    assert_eq!(event.payload["import_price_per_kwh"], -0.05);
+}
+
 /// A WiZ bulb whose next poll hangs until the engine drops it.
 struct Gate {
     bulb: Mutex<FakeWiz>,
