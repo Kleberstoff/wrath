@@ -2293,6 +2293,7 @@ pub fn build_section(
             put_str(&mut table, "console_host", host.clone());
             table.insert("console_port".into(), toml::Value::Integer(i64::from(port?)));
             put_str(&mut table, "auth_kind", "api_key".into());
+            table.insert("integration_api".into(), toml::Value::Boolean(true));
             put_str(&mut table, "secret_handle", handle("api_key")?);
             pin(&mut table);
         }

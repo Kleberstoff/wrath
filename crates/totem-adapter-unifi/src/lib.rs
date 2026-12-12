@@ -66,7 +66,11 @@
 //!
 //! # Sources
 //!
-//! The UniFi OS local API is undocumented by Ubiquiti. The endpoints, field names and the
+//! With `integration_api = true`, an API key reads local sites, connected clients and
+//! camera status by polling. See <https://developer.ui.com/network/v11.1.61/openapi.json>
+//! and <https://developer.ui.com/protect/v7.4.118/get-v1cameras>.
+//!
+//! The classic endpoints are undocumented by Ubiquiti. The endpoints, field names and the
 //! binary packet format below were modelled from public reverse-engineering write-ups; nothing
 //! was copied from another project, and every inference is marked in the module that makes it.
 //!

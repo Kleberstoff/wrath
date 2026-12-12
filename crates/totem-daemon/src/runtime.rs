@@ -5096,6 +5096,7 @@ async fn start_unifi_adapter(
                 .iter()
                 .map(|item| item.trim().to_string()),
         );
+    config.integration_api = section.integration_api;
     for client in &section.tracked_clients {
         config = config.with_tracked_client(client.mac.trim(), client.person.trim());
     }
