@@ -346,6 +346,32 @@ impl AdapterContext {
         self.bus.emit(event)
     }
 
+    /// Publish one lifecycle Fact for this launch and its final value immediately
+    /// before grant revocation. Both emissions go through normal bus checks.
+    pub fn emit_lifecycle(
+        &self,
+        thing: ThingId,
+        path: Path,
+        schema: SchemaName,
+        running: serde_json::Value,
+        stopped: serde_json::Value,
+    ) -> Result<EventId, CoreError> {
+        let supervisor = self.supervisor.upgrade();
+        let mut entries = supervisor.as_ref().map(|sup| sup.entries.write());
+        self.ensure_current(entries.as_deref())?;
+        let entry = entries.as_mut().and_then(|e| e.get_mut(self.principal()))
+            .expect("ensure_current checked this launch under the same guard");
+        if entry.stop_fact.is_some() {
+            return Err(CoreError::Adapter("Lifecycle Fact already registered".into()));
+        }
+        let id = self.emit(Event::fact(
+            thing, path.clone(), schema.clone(), running,
+            self.principal().clone(), self.manifest.principal_kind.origin(),
+        ))?;
+        entry.stop_fact = Some((thing, path, schema, stopped));
+        Ok(id)
+    }
+
     /// Submits a correlated request event stamped with this adapter's principal identity.
     pub async fn request(&self, mut event: Event) -> Result<Event, CoreError> {
         event.emitter = self.manifest.principal.clone();
@@ -726,6 +752,25 @@ struct SupervisedEntry {
     effective_sandbox: Vec<SandboxCapability>,
     status: AdapterStatus,
     shutdown_tx: watch::Sender<bool>,
+    stop_fact: Option<(ThingId, Path, SchemaName, serde_json::Value)>,
+}
+
+impl SupervisedEntry {
+    fn finish(&mut self, bus: &EventBus) {
+        let principal = &self.manifest.principal;
+        if let Some((thing, path, schema, value)) = self.stop_fact.take() {
+            let event = Event::fact(thing, path, schema, value, principal.clone(), self.manifest.principal_kind.origin());
+            if let Err(err) = bus.emit(event) {
+                tracing::debug!(%principal, error = %err, "could not publish final adapter lifecycle Fact");
+            }
+        }
+        // M9: Revoke synchronously, including delegated grants, before name reuse.
+        let _ = bus.grants().revoke_all_for_principal(principal, &PrincipalId::root());
+        if self.manifest.is_policy_adapter {
+            bus.grants().unregister_policy_principal(principal);
+        }
+        bus.grants().unregister_principal(principal);
+    }
 }
 
 /// Core supervisor starting, monitoring, and stopping adapters.
@@ -791,6 +836,7 @@ impl Supervisor {
                     effective_sandbox: effective_sandbox.clone(),
                     status: AdapterStatus::Running,
                     shutdown_tx,
+                    stop_fact: None,
                 },
             );
 
@@ -1002,6 +1048,7 @@ impl Supervisor {
                     effective_sandbox: effective.sandbox.clone(),
                     status: AdapterStatus::Running,
                     shutdown_tx,
+                    stop_fact: None,
                 },
             );
 
@@ -1055,7 +1102,6 @@ impl Supervisor {
         };
         let sup_weak = Arc::downgrade(self);
         let task_principal = principal.clone();
-        let is_policy = manifest.is_policy_adapter;
 
         tokio::spawn(async move {
             // The adapter runs in a task of its own, so a panic in its code ends that task
@@ -1083,14 +1129,7 @@ impl Supervisor {
                                 message: err.to_string(),
                             },
                         };
-                        let _ = sup
-                            .bus
-                            .grants()
-                            .revoke_all_for_principal(&task_principal, &PrincipalId::root());
-                        if is_policy {
-                            sup.bus.grants().unregister_policy_principal(&task_principal);
-                        }
-                        sup.bus.grants().unregister_principal(&task_principal);
+                        entry.finish(&sup.bus);
                     }
                 }
             }
@@ -1110,22 +1149,12 @@ impl Supervisor {
     /// immediately transitions to fail-closed mode on `Ask` and unknowns.
     pub fn stop_adapter(&self, principal: &PrincipalId) -> bool {
         let mut guard = self.entries.write();
-        let Some(entry) = guard.remove(principal) else {
+        let Some(mut entry) = guard.remove(principal) else {
             return false;
         };
         let _ = entry.shutdown_tx.send(true);
 
-        // M9: Revoke/remove all grants for the stopped adapter (cascading to children),
-        // bump epoch, and unregister principal so the name can be cleanly reused.
-        let _ = self
-            .bus
-            .grants()
-            .revoke_all_for_principal(principal, &PrincipalId::root());
-
-        if entry.manifest.is_policy_adapter {
-            self.bus.grants().unregister_policy_principal(principal);
-        }
-        self.bus.grants().unregister_principal(principal);
+        entry.finish(&self.bus);
         true
     }
 
@@ -1153,17 +1182,9 @@ impl Supervisor {
     /// Stops all supervised adapters and cleans up their grants.
     pub fn shutdown_all(&self) {
         let mut guard = self.entries.write();
-        let drained: Vec<(PrincipalId, SupervisedEntry)> = guard.drain().collect();
-        for (principal, entry) in drained {
+        for (_, mut entry) in guard.drain() {
             let _ = entry.shutdown_tx.send(true);
-            let _ = self
-                .bus
-                .grants()
-                .revoke_all_for_principal(&principal, &PrincipalId::root());
-            if entry.manifest.is_policy_adapter {
-                self.bus.grants().unregister_policy_principal(&principal);
-            }
-            self.bus.grants().unregister_principal(&principal);
+            entry.finish(&self.bus);
         }
     }
 

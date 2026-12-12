@@ -233,6 +233,14 @@ cd_trust_dir = "/var/lib/totem/matter/cd"
 | `paa_trust_dir` | built-in roots | Folder of Matter Product Attestation Authority (PAA) root certificates (`.der` and `.pem`) verified when commissioning devices in `"native"` mode. Relative paths resolve from `totem.toml`'s folder, and `totemd check` verifies that every certificate loads cleanly. |
 | `cd_trust_dir` | none | Optional folder of Matter Certification Declaration (CD) signing certificates (`.der` and `.pem`) for `"native"` mode. Relative paths resolve from `totem.toml`'s folder. |
 
+For Matter over Thread, the hub must accept the border router's IPv6 route information
+options (RFC 4191). On Linux without NetworkManager, set `accept_ra=1` and
+`accept_ra_rt_info_max_plen=64` under `net.ipv6.conf.<interface>` on the interface
+that receives the router advertisements. If `totem matter list` shows
+`Offline (no route)`, check the route to the displayed address. The native controller
+looks up offline nodes on the local network every 30 seconds and saves a new address
+only after authenticating the node.
+
 ## Guided setup
 
 `[setup]`. Step-by-step pairing for some integrations, driven through the API. Off by default.
