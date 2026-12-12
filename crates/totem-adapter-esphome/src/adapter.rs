@@ -69,8 +69,8 @@ use crate::proto::{
 };
 use crate::schemas::{
     self as esphome_schemas, sanitize_path_segment, BinarySensorReading, ButtonPress, ColorState,
-    FanState, LockState, NodeInfo, NumberValue, SelectOption, SensorReading, TextSensorReading,
-    ValveState,
+    EnergyReading, FanState, LockState, NodeInfo, NumberValue, PowerReading, SelectOption,
+    SensorReading, TextSensorReading, ValveState,
 };
 
 /// ESPHome API protocol major version spoken by this Adapter.
@@ -459,6 +459,8 @@ where
         .bidirectional_typed_schema::<standard::ColorTempState>()
         .emit_typed_schema::<standard::TemperatureReading>()
         .emit_typed_schema::<standard::HumidityReading>()
+        .emit_typed_schema::<PowerReading>()
+        .emit_typed_schema::<EnergyReading>()
         .emit_typed_schema::<standard::OccupancyState>()
         .bidirectional_typed_schema::<standard::CoverState>()
         .bidirectional_typed_schema::<standard::ThermostatState>()
@@ -1665,6 +1667,11 @@ fn entity_schemas(
         EntityKind::Sensor => {
             let mut emitted = vec![esphome_schemas::sensor()];
             emitted.extend(sensor_extra);
+            match electrical_sensor(unit, device_class) {
+                Some(ElectricalSensor::Power(_)) => emitted.push(standard::power()),
+                Some(ElectricalSensor::Energy(_)) => emitted.push(standard::energy()),
+                None => {}
+            }
             (emitted, Vec::new())
         }
         EntityKind::BinarySensor => {
@@ -1697,6 +1704,27 @@ fn entity_schemas(
         ),
         EntityKind::TextSensor => (vec![esphome_schemas::text_sensor()], Vec::new()),
         EntityKind::Siren => (vec![standard::switch()], vec![standard::switch()]),
+    }
+}
+
+/// Multipliers into the units used by the shared schemas, for discovery and state pushes.
+enum ElectricalSensor {
+    Power(f64),
+    Energy(f64),
+}
+
+fn electrical_sensor(unit: Option<&str>, class: Option<&str>) -> Option<ElectricalSensor> {
+    use ElectricalSensor::{Energy, Power};
+    match (unit.unwrap_or(""), class.unwrap_or("")) {
+        ("kW", _) => Some(Power(1000.0)),
+        ("W", _) | ("", "power") => Some(Power(1.0)),
+        ("Wh", _) => Some(Energy(0.001)),
+        ("kWh", _) | ("", "energy") => Some(Energy(1.0)),
+        ("MW", "power") => Some(Power(1_000_000.0)),
+        ("mW", "power") => Some(Power(0.001)),
+        ("MWh", "energy") => Some(Energy(1000.0)),
+        ("GJ", "energy") => Some(Energy(277.777_777_8)),
+        _ => None,
     }
 }
 
@@ -2520,6 +2548,16 @@ fn emit_sensor(entity: &MountedEntity, value: f32) {
         || (unit.as_deref() == Some("%") && device_class.is_none());
     if looks_like_humidity && (0.0..=100.0).contains(&value) {
         entity.say(&standard::HumidityReading { percent: value });
+    }
+
+    match electrical_sensor(unit.as_deref(), device_class.as_deref()) {
+        Some(ElectricalSensor::Power(scale)) => entity.say(&PowerReading {
+            watts: convert::round_to(value * scale, 3),
+        }),
+        Some(ElectricalSensor::Energy(scale)) if value >= 0.0 => entity.say(&EnergyReading {
+            kwh: convert::round_to(value * scale, 6),
+        }),
+        _ => {}
     }
 
     entity.say(&SensorReading {

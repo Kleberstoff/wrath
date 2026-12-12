@@ -179,6 +179,55 @@ async fn mount_connected_adapter(
     app
 }
 
+#[tokio::test(start_paused = true)]
+async fn electrical_sensors_publish_standard_and_original_readings() {
+    let cases = [
+        (1, "load", "kW", "power", 1.5, schemas::power(), "watts", 1500.0),
+        (2, "export", "W", "", -12.5, schemas::power(), "watts", -12.5),
+        (3, "meter", "Wh", "", 2500.0, schemas::energy(), "kwh", 2.5),
+        (4, "total", "kWh", "energy", 8.25, schemas::energy(), "kwh", 8.25),
+        (5, "draw", "", "power", 25.0, schemas::power(), "watts", 25.0),
+        (6, "usage", "", "energy", 0.5, schemas::energy(), "kwh", 0.5),
+        (7, "small", "mW", "power", 1.25, schemas::power(), "watts", 0.001),
+        (8, "large", "MW", "power", 2.0, schemas::power(), "watts", 2e6),
+        (9, "bulk", "MWh", "energy", 1.5, schemas::energy(), "kwh", 1500.0),
+        (10, "heat", "GJ", "energy", 1.0, schemas::energy(), "kwh", 277.777_778),
+    ];
+    let mut config = MockNodeConfig::new(NODE_NAME);
+    for &(key, id, unit, class, ..) in &cases {
+        config = config.with_entity(MockEntitySpec::sensor(key, id, id, unit, class));
+    }
+    let harness = TestHarness::new();
+    let (connector, server_rx) = DuplexEsphomeConnector::plaintext(4096);
+    let node = MockEsphomeNode::start(server_rx, config);
+    let _app = mount_connected_adapter(&harness, connector, &node).await;
+    let timeout = Duration::from_secs(2);
+    let sensor = totem_adapter_esphome::sensor();
+    for (key, id, unit, class, value, schema, field, expected) in cases {
+        let path = format!("/esphome/sensor/{id}");
+        let paths = harness.bus().paths();
+        let thing = paths.resolve(&Path::new(&path).unwrap()).unwrap();
+        let record = paths.get(thing).unwrap();
+        assert!(record.schemas_emitted.contains(&schema), "{path}");
+        assert!(record.schemas_emitted.contains(&sensor));
+        assert!(record.schemas_accepted.is_empty());
+        if schema == schemas::energy() {
+            assert!(node.push_sensor(key, -1.0));
+            let raw = harness.next_fact_matching(&path, sensor.clone(), timeout).await.unwrap();
+            assert_eq!(raw.payload["value"], -1.0);
+            assert!(harness.bus().retained_event(thing, &schema).is_none());
+        }
+        assert!(node.push_sensor(key, value));
+        let fact = harness.next_fact_matching(&path, schema, timeout).await.unwrap();
+        assert_eq!(payload_f64(&fact, field), expected);
+        let raw = harness.next_fact_matching(&path, sensor.clone(), timeout).await.unwrap();
+        assert_eq!(payload_f64(&raw, "value"), f64::from(value));
+        assert_eq!(raw.payload["unit"].as_str().unwrap_or_default(), unit);
+        assert_eq!(raw.payload["device_class"].as_str().unwrap_or_default(), class);
+    }
+    harness.shutdown();
+}
+
 #[tokio::test]
 async fn plaintext_end_to_end_discovery_push_and_actuation() {
     let harness = TestHarness::new();

@@ -219,11 +219,43 @@ pub fn esphome_schemas() -> Vec<Schema> {
 /// registers beyond [`totem_adapter_sdk::schemas::common_schemas`].
 pub fn shared_schemas() -> Vec<Schema> {
     vec![
+        standard::power_schema(),
+        standard::energy_schema(),
         standard::fan_schema(),
         standard::lock_schema(),
         standard::valve_schema(),
         standard::color_schema(),
     ]
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PowerReading {
+    pub watts: f64,
+}
+
+impl TypedSchema for PowerReading {
+    fn schema_name() -> SchemaName {
+        standard::power()
+    }
+
+    fn schema_descriptor() -> Schema {
+        standard::power_schema()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct EnergyReading {
+    pub kwh: f64,
+}
+
+impl TypedSchema for EnergyReading {
+    fn schema_name() -> SchemaName {
+        standard::energy()
+    }
+
+    fn schema_descriptor() -> Schema {
+        standard::energy_schema()
+    }
 }
 
 /// Payload for `number@1`.

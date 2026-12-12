@@ -10,7 +10,7 @@
 //!   `/esphome/number/<id>`, `/esphome/select/<id>`, `/esphome/text_sensor/<id>`,
 //!   `/esphome/siren/<id>`), plus `/esphome/node` for retained node metadata;
 //! - pushed states become normalized Totem `Fact` Events (`switch@1`, `brightness@1`,
-//!   `color_temp@1`, `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1`,
+//!   `color_temp@1`, `temperature@1`, `humidity@1`, `power@1`, `energy@1`, `occupancy@1`, `cover@1`,
 //!   `thermostat@1`, `color@1`, `fan@1`, `lock@1`, `valve@1`, plus the generic `sensor@1`,
 //!   `binary_sensor@1`, `button.press@1`, `number@1`, `select@1`, `text_sensor@1`);
 //! - Totem `Request` Events become ESPHome command frames and are answered with a

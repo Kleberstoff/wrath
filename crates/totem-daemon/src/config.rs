@@ -5378,7 +5378,7 @@ impl Default for MqttSection {
             client_id: "totem-daemon".to_string(),
             username: None,
             password: None,
-            discovery_prefix: "totem".to_string(),
+            discovery_prefix: totem_adapter_mqtt::MqttAdapterConfig::default().discovery_prefix,
             owned_prefix: "/mqtt".to_string(),
             allowed_cidrs: Vec::new(),
             tls: false,
