@@ -41,7 +41,7 @@ use crate::pure_codec::{
 };
 use crate::schemas::{schema_name, unifi_schema_names, unifi_schemas_with_history};
 use crate::transport::{
-    HttpsUnifiTransport, UnifiCredential, UnifiTransport, UnifiTransportConfig, UnifiUpdateStream,
+    HttpsUnifiTransport, UnifiCredential, UnifiError, UnifiTransport, UnifiTransportConfig, UnifiUpdateStream,
 };
 
 /// Default strictly local/private CIDRs permitted for console communication.
@@ -369,12 +369,7 @@ impl UnifiAdapterConfig {
                 "unifi intervals and timeouts must be greater than zero".to_string(),
             ));
         }
-        if !self.allow_cleartext_loopback && self.pinned_ca_pem.is_none() {
-            tracing::debug!(
-                "unifi console certificate is not pinned; the egress policy is the only guard"
-            );
-        }
-        Ok(())
+        self.transport_config().validate().map_err(|err| SdkError::Protocol(err.to_string()))
     }
 
     /// Projects this configuration onto the pure policy, validating it on the way.
@@ -569,11 +564,9 @@ async fn apply_effects(
             },
             UnifiEffect::HttpGet { request } => {
                 let fetched = shell.transport.fetch(&request).await;
-                let fetched = if request.purpose == RequestPurpose::NetworkClients || !shell.config.network_enabled {
-                    rt.track(fetched)
-                } else {
-                    fetched
-                };
+                // When both applications are enabled only Network owns console health.
+                let primary = request.purpose == RequestPurpose::NetworkClients || !shell.config.network_enabled;
+                let fetched = if primary { rt.track(fetched) } else { fetched };
                 let input = match fetched {
                     Ok(body) => match request.purpose {
                         RequestPurpose::NetworkClients => UnifiInput::NetworkBody {
@@ -588,6 +581,11 @@ async fn apply_effects(
                         RequestPurpose::ProtectUpdates => continue,
                     },
                     Err(err) => {
+                        if primary && !*shell.ready_tx.borrow()
+                            && matches!(err, UnifiError::Tls | UnifiError::Unauthorized { .. })
+                        {
+                            return Err(SdkError::Protocol(err.to_string()));
+                        }
                         tracing::warn!(
                             purpose = ?request.purpose,
                             kind = ?err.failure_kind(),
@@ -687,9 +685,7 @@ async fn run_io_loop(rt: AdapterRuntime, mut shell: UnifiShell) -> SdkResult<()>
             }
             _ = poll.tick() => {
                 let effects = shell.reduce(UnifiInput::PollTick { at_ms: now_ms() });
-                if let Err(err) = apply_effects(&mut shell, &rt, effects, &mut outbound, &inbound_tx).await {
-                    tracing::warn!(error = %err, "unifi poll step failed");
-                }
+                apply_effects(&mut shell, &rt, effects, &mut outbound, &inbound_tx).await?;
             }
             event = inbound_rx.recv() => {
                 let input = match event {
@@ -720,16 +716,10 @@ async fn run_init(rt: AdapterRuntime, shell: UnifiShell) -> SdkResult<()> {
     let loop_rt = rt.clone();
     let mut ready = shell.ready_tx.subscribe();
     let wait = shell.config.startup_wait;
-    tokio::spawn(async move {
-        let report_rt = loop_rt.clone();
-        if let Err(err) = run_io_loop(loop_rt, shell).await {
-            tracing::warn!(error = %err, "The connection to UniFi stopped with an error");
-            report_rt.not_connected(&err);
-        }
-    });
-
+    let mut task = tokio::spawn(run_io_loop(loop_rt, shell));
     let mut shutdown = rt.shutdown();
     tokio::select! {
+        result = &mut task => return result.map_err(|err| SdkError::Disconnected(err.to_string()))?,
         _ = tokio::time::timeout(wait, async {
             loop {
                 if *ready.borrow() {
@@ -861,7 +851,7 @@ mod tests {
     use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
 
     fn config() -> UnifiAdapterConfig {
-        UnifiAdapterConfig::new().with_console("192.168.1.1", 443)
+        UnifiAdapterConfig::new().with_console("127.0.0.1", 443).with_cleartext_loopback(true)
     }
 
     fn credential() -> UnifiCredential {
@@ -932,6 +922,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_configuration() {
+        let unpinned = UnifiAdapterConfig::new().with_console("192.168.1.1", 443);
+        assert!(unpinned.validate().unwrap_err().to_string().contains("certificate is not pinned"));
         assert!(UnifiAdapter::build(config().with_name("  "), credential()).is_err());
         assert!(UnifiAdapter::build(config().with_owned_prefix("unifi"), credential()).is_err());
         assert!(UnifiAdapter::build(config().with_console("8.8.8.8", 443), credential()).is_err());
@@ -1003,6 +995,7 @@ mod tests {
     #[test]
     fn the_transport_config_carries_the_pin_and_the_server_name() {
         let transport = config()
+            .with_cleartext_loopback(false)
             .with_pinned_ca_pem(b"-----BEGIN CERTIFICATE-----".to_vec())
             .with_tls_server_name("unifi.local")
             .transport_config();

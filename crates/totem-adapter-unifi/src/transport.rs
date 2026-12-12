@@ -99,7 +99,7 @@ pub enum UnifiError {
     #[error("unifi console did not answer in time")]
     Timeout,
     /// The TLS session could not be established.
-    #[error("unifi console TLS could not be established")]
+    #[error("unifi console certificate was rejected")]
     Tls,
     /// The egress policy refused the destination.
     #[error("unifi egress was denied")]
@@ -357,7 +357,7 @@ impl UnifiTransportConfig {
         self
     }
 
-    fn validate(&self) -> Result<(), UnifiError> {
+    pub(crate) fn validate(&self) -> Result<(), UnifiError> {
         if !is_local_host(&self.host) {
             return Err(UnifiError::Config(
                 "console host must be a local address literal or a .local name".to_string(),
@@ -377,6 +377,9 @@ impl UnifiTransportConfig {
             return Err(UnifiError::Config(
                 "max_response_bytes must be greater than zero".to_string(),
             ));
+        }
+        if self.use_tls && self.pinned_ca_pem.is_none() {
+            return Err(UnifiError::Config("unifi console certificate is not pinned".into()));
         }
         if !self.use_tls {
             if !self.allow_cleartext_loopback {

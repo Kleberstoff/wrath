@@ -733,6 +733,17 @@ fn build_reqwest_client(
 }
 
 fn format_reqwest_error(context: &str, err: reqwest::Error) -> SdkError {
+    // Preserve a certificate rejection without exposing the URL or the raw error chain.
+    let mut cause = std::error::Error::source(&err);
+    while let Some(source) = cause {
+        if matches!(source.downcast_ref::<rustls::Error>(), Some(rustls::Error::InvalidCertificate(_))) {
+            return SdkError::Tls("server certificate was rejected".into());
+        }
+        cause = match source.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()) {
+            Some(inner) => Some(inner),
+            None => source.source(),
+        };
+    }
     // Strip URLs so query strings / API keys never leak into errors or logs.
     let sanitized = err.without_url();
     if sanitized.is_timeout() {
