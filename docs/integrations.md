@@ -635,8 +635,9 @@ file below is the alternative.
 
 **You need:** the MQTT server's address, and a user name and password if it requires them.
 
-**Devices that appear:** devices that publish discovery messages under the `discovery_prefix`
-topic.
+**Devices that appear:** by default, the hub looks for announcements under `homeassistant/`,
+including when you add MQTT in the app. If your devices announce under `totem/`, set
+`discovery_prefix = "totem"` in the configuration file.
 
 ```toml
 [mqtt]
@@ -644,6 +645,7 @@ enabled = true
 host = "192.168.1.20"
 username = "totem"
 password = "${TOTEM_MQTT_PASSWORD}"
+discovery_prefix = "homeassistant"
 allowed_cidrs = ["192.168.1.20/32"]
 ```
 
@@ -653,7 +655,7 @@ allowed_cidrs = ["192.168.1.20/32"]
 | `port` | `1883` | The MQTT server's port. |
 | `username` | none | User name, if needed. |
 | `password` | none | Password: `"${VARIABLE}"` or `"secret://<name>"` saved for `/adapters/mqtt`. A password needs a `username`. |
-| `discovery_prefix` | `"totem"` | The topic devices announce themselves under. |
+| `discovery_prefix` | `"homeassistant"` | The topic prefix devices announce themselves under. |
 | `client_id` | `"totem-daemon"` | The name the hub uses on the MQTT server. |
 | `tls` | `false` | Set to `true` to connect to the MQTT server over TLS (usually port `8883`). |
 | `ca_pem_path` | none | Path to a PEM CA certificate file to trust when `tls = true`. When omitted, the system trust store is used. |

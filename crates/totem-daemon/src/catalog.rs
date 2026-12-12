@@ -4006,6 +4006,22 @@ mod tests {
     }
 
     #[test]
+    fn mqtt_setup_inherits_discovery_prefix_and_file_overrides_win() {
+        let mqtt = check("mqtt", json!({"host":"127.0.0.1"})).unwrap();
+        let section = build_section("mqtt", &mqtt, &BTreeMap::new(), true, &ctx(false)).unwrap();
+        let file = render_managed_file("mqtt", section, &BTreeMap::new());
+        let config = format!("{}{file}", base("totem-data", false));
+        for (setting, expected) in [
+            ("", "homeassistant"),
+            ("discovery_prefix = \"totem\"", "totem"),
+            ("discovery_prefix = \"house/devices\"", "house/devices"),
+        ] {
+            let parsed = crate::config::DaemonConfig::from_toml_str(&format!("{config}\n{setting}")).unwrap();
+            assert_eq!(parsed.mqtt.unwrap().discovery_prefix, expected);
+        }
+    }
+
+    #[test]
     fn sections_pin_the_address_and_never_hold_a_secret() {
         let mqtt = check("mqtt", json!({"host":"192.168.1.20","username":"totem","password":"hunter2"})).unwrap();
         let handles: BTreeMap<String, String> = [("password".to_string(), "secret://adapters/mqtt/mqtt.x.password".to_string())].into_iter().collect();
