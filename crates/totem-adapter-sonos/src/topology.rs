@@ -220,6 +220,21 @@ mod tests {
     }
 
     #[test]
+    fn members_and_nested_satellites_can_each_report_32_attributes() {
+        let extra: String = (0..30).map(|i| format!(" x{i}='v'")).collect();
+        let raw = format!(
+            "<ZoneGroups><ZoneGroup Coordinator='RINCON_A'>
+               <ZoneGroupMember UUID='RINCON_A' ZoneName='Kitchen'{extra}>
+                 <Satellite UUID='RINCON_B' ZoneName='Kitchen'{extra}/>
+               </ZoneGroupMember>
+             </ZoneGroup></ZoneGroups>"
+        );
+        let groups = parse_zone_group_state(&raw).expect("topology parses");
+        assert_eq!(member_ids(&groups), ["RINCON_A"]);
+        assert_eq!(groups[0].members[0].zone_name.as_deref(), Some("Kitchen"));
+    }
+
+    #[test]
     fn lookups_answer_the_grouping_questions() {
         let groups = parse_zone_group_state(TWO_GROUPS).expect("state parses");
         assert_eq!(coordinator_of(&groups, "RINCON_B"), Some("RINCON_A"));

@@ -31,6 +31,7 @@
 //! | `media_player@1` | normalized player state and control, shared with `totem-adapter-media` |
 //! | `media.announce@1` | TTS, doorbell chime and intercom announcements — **`SafetyClass::Critical`** |
 //! | `speaker.group@1` | zone-group membership and coordinator |
+//! | `name@1` | the speaker's room or the rooms in a group |
 //! | `sonos.control@1` | seek, join/leave group, play a URI |
 //! | `sonos.status@1` | this adapter's own health, as counts and booleans |
 //!
