@@ -245,6 +245,22 @@ pub fn find_telegram(buffer: &[u8]) -> Result<Option<TelegramSpan>, DsmrError> {
     Ok(Some(TelegramSpan { start, end }))
 }
 
+/// One MQTT publish must contain a whole telegram. Never join separate messages
+/// or mistake a slash in status JSON for a header. The codec checks the CRC.
+#[must_use]
+pub fn telegram_payload(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"/") || bytes.len() > MAX_TELEGRAM_BYTES + 2 {
+        return None;
+    }
+    if bytes.ends_with(b"\r\n") {
+        bytes.truncate(bytes.len() - 2);
+    } else if bytes.ends_with(b"\n") {
+        bytes.pop();
+    }
+    let span = find_telegram(&bytes).ok()??;
+    (span.end == bytes.len() && bytes.contains(&b'\n')).then_some(bytes)
+}
+
 /// One parsed OBIS line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObisEntry {
@@ -618,6 +634,9 @@ mod tests {
 
         assert_eq!(find_telegram(b"no telegram here"), Ok(None));
         assert_eq!(find_telegram(b"/XMX5\r\n1-0:1.8.1(0*kWh)\r\n"), Ok(None));
+        for fragment in ["/HAN\r\n!12\r\n", "/HAN\r\n!123\r\n", "/!1234"] {
+            assert_eq!(telegram_payload(fragment.as_bytes().to_vec()), None);
+        }
         // The terminator arrived but the CRC has not.
         assert_eq!(find_telegram(b"/XMX5\r\n!1A"), Ok(None));
     }
