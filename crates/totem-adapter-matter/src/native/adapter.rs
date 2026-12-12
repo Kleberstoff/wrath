@@ -1601,74 +1601,69 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
     let mut shutdown = rt.shutdown();
     let mut recv_buf = vec![0u8; MAX_MATTER_DATAGRAM_BYTES];
 
+    let mut schedule = super::discovery::Schedule::default();
+    let mut probes = tokio::task::JoinSet::new();
+    let fabric = controller.compressed_fabric_id().filter(|_| !shared.config.bind_addr.ip().is_loopback());
     loop {
-        tokio::select! {
+        if let Some(id) = fabric {
+            if let Some(nodes) = schedule.update(tokio::time::Instant::now(), controller.offline_nodes()) {
+                probes.spawn(super::discovery::resolve(id, nodes));
+            }
+        }
+        let (now, outputs) = tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
                 }
+                continue;
             }
-            recv = socket.recv_from(&mut recv_buf) => {
-                match recv {
-                    Ok((len, raw_from)) => {
-                        match LocalPeerAddr::parse(raw_from) {
-                            Ok(local_from) => {
-                                if let Ok(from) = local_from.to_peer_address() {
-                                    let bytes = recv_buf[..len].to_vec();
-                                    let now = shared.config.clock.now();
-                                    let outputs = controller.step(
-                                        now,
-                                        ControllerInput::Datagram { from, bytes },
-                                        &mut rng,
-                                    );
-                                    process_outputs(
-                                        outputs,
-                                        now,
-                                        &rt,
-                                        &shared,
-                                        &socket,
-                                        socket_is_v6,
-                                        &mut controller,
-                                        &fabric_store,
-                                        &mut pending,
-                                        &mut pending_labels,
-                                        &mut projectors,
-                                        timer.as_mut(),
-                                        &mut timer_armed,
-                                    )
-                                    .await;
-                                }
-                            }
-                            Err(_) => {
-                                warn!(from = %raw_from, "dropped Matter UDP datagram from non-local peer");
-                            }
-                        }
+            _ = async { tokio::time::sleep_until(schedule.next.unwrap()).await },
+                if schedule.next.is_some() && probes.is_empty() => continue,
+            Some(result) = probes.join_next() => {
+                let Some(mut pending) = schedule.pending.take() else { continue };
+                let candidates = match result {
+                    Ok(Ok(peers)) => peers,
+                    Ok(Err(err)) => {
+                        debug!(error = %err, "Matter operational discovery failed");
+                        continue;
                     }
                     Err(err) => {
-                        warn!(error = %err, "Matter UDP recv_from error");
+                        warn!(error = %err, "Matter operational probe failed");
+                        continue;
                     }
+                };
+                let now = shared.config.clock.now();
+                let mut outputs = Vec::new();
+                for (node, peer) in candidates {
+                    let Ok(address) = peer.to_peer_address() else { continue };
+                    if peer.wire_target(socket_is_v6).is_err() || controller.live_address(node) == Some(&address)
+                        || pending.remove(&node).is_none() {
+                        continue;
+                    }
+                    outputs.extend(controller.step(now, ControllerInput::Rediscover { node, address }, &mut rng));
                 }
+                if outputs.is_empty() { continue; }
+                (now, outputs)
+            }
+            recv = socket.recv_from(&mut recv_buf) => {
+                let (len, raw_from) = match recv {
+                    Ok(packet) => packet,
+                    Err(err) => {
+                        warn!(error = %err, "Matter UDP recv_from error");
+                        continue;
+                    }
+                };
+                let Ok(from) = LocalPeerAddr::parse(raw_from).and_then(LocalPeerAddr::to_peer_address) else {
+                    warn!(from = %raw_from, "dropped Matter UDP datagram from non-local peer");
+                    continue;
+                };
+                let bytes = recv_buf[..len].to_vec();
+                let now = shared.config.clock.now();
+                (now, controller.step(now, ControllerInput::Datagram { from, bytes }, &mut rng))
             }
             () = &mut timer, if timer_armed => {
-                timer_armed = false;
                 let now = shared.config.clock.now();
-                let outputs = controller.step(now, ControllerInput::Tick, &mut rng);
-                process_outputs(
-                    outputs,
-                    now,
-                    &rt,
-                    &shared,
-                    &socket,
-                    socket_is_v6,
-                    &mut controller,
-                    &fabric_store,
-                    &mut pending,
-                    &mut pending_labels,
-                    &mut projectors,
-                    timer.as_mut(),
-                    &mut timer_armed,
-                )
-                .await;
+                (now, controller.step(now, ControllerInput::Tick, &mut rng))
             }
             maybe_action = action_rx.recv() => {
                 let Some(action) = maybe_action else {
@@ -1746,24 +1741,13 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                 };
                 let now = shared.config.clock.now();
                 let outputs = controller.step(now, input, &mut rng);
-                process_outputs(
-                    outputs,
-                    now,
-                    &rt,
-                    &shared,
-                    &socket,
-                    socket_is_v6,
-                    &mut controller,
-                    &fabric_store,
-                    &mut pending,
-                    &mut pending_labels,
-                    &mut projectors,
-                    timer.as_mut(),
-                    &mut timer_armed,
-                )
-                .await;
+                (now, outputs)
             }
-        }
+        };
+        process_outputs(
+            outputs, now, &rt, &shared, &socket, socket_is_v6, &mut controller, &fabric_store,
+            &mut pending, &mut pending_labels, &mut projectors, timer.as_mut(), &mut timer_armed,
+        ).await;
     }
 
     // Clean shutdown: detach channel, clear live topology, and wake waiting callers.
