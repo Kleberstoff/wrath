@@ -116,6 +116,8 @@ pub struct UnifiAdapterConfig {
     pub site: String,
     /// `true` for a self-hosted Network application without the UniFi OS proxy prefix.
     pub legacy_network_api: bool,
+    /// Poll local UniFi OS integration v1 resources using an API key.
+    pub integration_api: bool,
     /// Whether the Network client table is polled.
     pub network_enabled: bool,
     /// Whether Protect bootstrap and updates are used.
@@ -160,6 +162,7 @@ impl Default for UnifiAdapterConfig {
             console_port: crate::discovery::UNIFI_DEFAULT_HTTPS_PORT,
             site: DEFAULT_SITE.to_string(),
             legacy_network_api: false,
+            integration_api: false,
             network_enabled: true,
             protect_enabled: true,
             tracked_clients: Vec::new(),
@@ -386,6 +389,7 @@ impl UnifiAdapterConfig {
                 duration_ms(self.leave_after),
             )
             .with_subscribe_items(self.subscribe_items.clone());
+        policy.integration_api = self.integration_api;
         for tracked in &self.tracked_clients {
             let mac = MacAddress::parse(&tracked.mac)
                 .map_err(|err| SdkError::Protocol(format!("unifi tracked client: {err}")))?;
@@ -533,10 +537,14 @@ async fn apply_effects(
     outbound: &mut Option<mpsc::Sender<Vec<u8>>>,
     inbound: &mpsc::Sender<StreamEvent>,
 ) -> SdkResult<()> {
-    let (mounts, rest): (Vec<UnifiEffect>, Vec<UnifiEffect>) = effects
-        .into_iter()
-        .partition(|effect| matches!(effect, UnifiEffect::MountThing { .. }));
-    for effect in mounts.into_iter().chain(rest) {
+    // Paginated scans may need many requests. Use a work stack instead of nesting futures.
+    let enqueue = |stack: &mut Vec<_>, mut batch: Vec<UnifiEffect>| {
+        batch.sort_by_key(|effect| !matches!(effect, UnifiEffect::MountThing { .. }));
+        stack.extend(batch.into_iter().rev());
+    };
+    let mut stack = Vec::new();
+    enqueue(&mut stack, effects);
+    while let Some(effect) = stack.pop() {
         match effect {
             UnifiEffect::MountThing { path, schemas } => {
                 let names: Vec<SchemaName> = schemas.into_iter().map(schema_name).collect();
@@ -598,8 +606,7 @@ async fn apply_effects(
                     }
                 };
                 let next = shell.reduce(input);
-                // Boxed: this function calls itself, so the cycle needs one level of indirection.
-                Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                enqueue(&mut stack, next);
             }
             UnifiEffect::OpenUpdates { request } => {
                 // The socket handshake itself has no timeout of its own, so one is applied
@@ -619,7 +626,7 @@ async fn apply_effects(
                             at_ms: now_ms(),
                             open: true,
                         });
-                        Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                        enqueue(&mut stack, next);
                     }
                     Ok(Err(err)) => {
                         tracing::warn!(
@@ -634,7 +641,7 @@ async fn apply_effects(
                             at_ms: now_ms(),
                             kind: err.failure_kind(),
                         });
-                        Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                        enqueue(&mut stack, next);
                     }
                     Err(_) => {
                         tracing::warn!("unifi updates socket handshake timed out");
@@ -646,7 +653,7 @@ async fn apply_effects(
                             at_ms: now_ms(),
                             kind: FailureKind::Timeout,
                         });
-                        Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                        enqueue(&mut stack, next);
                     }
                 }
             }
@@ -774,6 +781,9 @@ impl UnifiAdapter {
             return Err(SdkError::Protocol(format!(
                 "unifi credential handle must be a secret:// reference of at most {MAX_SECRET_HANDLE_LEN} bytes"
             )));
+        }
+        if config.integration_api && (config.legacy_network_api || credential.kind() != UnifiAuthKind::ApiKey) {
+            return Err(SdkError::Protocol("UniFi integration v1 needs a UniFi OS console and API key".into()));
         }
         let policy = config.policy()?;
         let prefix = config.owned_prefix.trim_end_matches('/').to_string();

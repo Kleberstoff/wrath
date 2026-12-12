@@ -244,6 +244,75 @@ fn row_from_json(value: &Value) -> Result<ClientRow, NetworkError> {
     })
 }
 
+// Sites and connected clients use the same envelope. Never interpret an incomplete
+// snapshot, a non-advancing page or a changed result count as proof of absence.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    offset: usize,
+    limit: usize,
+    count: usize,
+    total_count: usize,
+    data: Vec<Value>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct NetworkScan {
+    pub site_id: Option<uuid::Uuid>,
+    pub offset: usize,
+    total: Option<usize>,
+    rows: Vec<ClientRow>,
+}
+
+impl NetworkScan {
+    pub fn accept(&mut self, bytes: &[u8], site: &str) -> Result<Option<ClientTable>, NetworkError> {
+        let page: Page = serde_json::from_slice(bytes).map_err(|_| NetworkError::InvalidJson)?;
+        let end = self.offset.saturating_add(page.data.len());
+        if page.offset != self.offset || page.count != page.data.len()
+            || page.count > page.limit || page.total_count > MAX_CLIENT_ROWS
+            || self.total.is_some_and(|n| n != page.total_count)
+            || end > page.total_count || (page.count == 0 && end < page.total_count)
+        {
+            return Err(NetworkError::InvalidField);
+        }
+        self.offset = end;
+        self.total = Some(page.total_count);
+        if self.site_id.is_none() {
+            if let Some(row) = page.data.iter().find(|row| row.get("internalReference").and_then(Value::as_str) == Some(site)) {
+                self.site_id = Some(row.get("id").and_then(Value::as_str)
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok()).ok_or(NetworkError::InvalidField)?);
+                self.offset = 0;
+                self.total = None;
+            } else if end == page.total_count {
+                return Err(NetworkError::MissingData);
+            }
+            return Ok(None);
+        }
+        for row in page.data {
+            let wired = match row.get("type").and_then(Value::as_str) {
+                Some("WIRED") => true,
+                Some("WIRELESS") => false,
+                Some("VPN" | "TELEPORT") => continue,
+                _ => return Err(NetworkError::InvalidField),
+            };
+            let mac = row.get("macAddress").and_then(Value::as_str).ok_or(NetworkError::InvalidMac)?;
+            self.rows.push(ClientRow {
+                mac: MacAddress::parse(mac)?,
+                wired: Some(wired),
+                hostname: bounded_text(row.get("name"), MAX_HOSTNAME_LEN)?,
+                address: bounded_text(row.get("ipAddress"), MAX_ADDRESS_LEN)?,
+                essid: None,
+            });
+        }
+        if end < page.total_count {
+            return Ok(None);
+        }
+        self.offset = 0;
+        self.total = None;
+        Ok(Some(ClientTable::from_rows(std::mem::take(&mut self.rows))))
+    }
+}
+
 /// Parses one `stat/sta` response body.
 ///
 /// A controller that answers with its error envelope (`meta.rc` anything but `ok`) is refused

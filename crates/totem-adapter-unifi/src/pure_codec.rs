@@ -45,12 +45,12 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use uuid::{Builder as UuidBuilder, Uuid};
 
-use crate::network::{parse_client_table, ClientTable, MacAddress};
+use crate::network::{parse_client_table, ClientTable, MacAddress, NetworkError, NetworkScan};
 use crate::packet::{
     decode_update_packet, encode_subscribe_packet, is_valid_id, PayloadFrame, UpdatePacket,
 };
 use crate::protect::{
-    parse_bootstrap, parse_camera_update, parse_event_item, smart_kind, CameraFields,
+    parse_snapshot, parse_camera_update, parse_event_item, smart_kind, CameraFields,
     ProtectBootstrap, SmartKind,
 };
 use crate::schemas::{CameraStatus, UnifiSchema};
@@ -231,6 +231,8 @@ pub struct UnifiPolicy {
     pub site: String,
     /// `true` for a self-hosted Network application without the UniFi OS proxy prefix.
     pub legacy_network_api: bool,
+    /// Poll local UniFi OS integration v1 resources using an API key.
+    pub integration_api: bool,
     /// Whether the Network client table is polled.
     pub network_enabled: bool,
     /// Whether Protect bootstrap and updates are used.
@@ -284,6 +286,7 @@ impl UnifiPolicy {
             owned_prefix: owned_prefix.into(),
             site: "default".to_string(),
             legacy_network_api: false,
+            integration_api: false,
             network_enabled: true,
             protect_enabled: true,
             tracked_clients: Vec::new(),
@@ -698,6 +701,7 @@ pub struct CameraTrack {
 /// The whole reducer state: bounded, ordered and comparable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiState {
+    scan: NetworkScan,
     console_path: String,
     console_mounted: bool,
     console_available: Option<bool>,
@@ -742,6 +746,7 @@ impl UnifiState {
         }
         path_owners.insert(console_path.clone(), CONSOLE_SEGMENT.to_string());
         Self {
+            scan: NetworkScan::default(),
             console_path,
             console_mounted: false,
             console_available: None,
@@ -1324,7 +1329,7 @@ fn apply_bootstrap(
     at_ms: i64,
     effects: &mut Vec<UnifiEffect>,
 ) {
-    next.bootstrap_seen = true;
+    next.bootstrap_seen = !policy.integration_api;
     next.bootstrap_pending = false;
     if let Some(cursor) = bootstrap.last_update_id {
         next.last_update_id = Some(cursor);
@@ -1345,7 +1350,9 @@ fn apply_bootstrap(
             apply_camera_fields(track, camera.fields, at_ms, true, effects);
         }
     }
-    push_open_updates(next, policy, effects);
+    if !policy.integration_api {
+        push_open_updates(next, policy, effects);
+    }
 }
 
 fn push_open_updates(next: &UnifiState, policy: &UnifiPolicy, effects: &mut Vec<UnifiEffect>) {
@@ -1498,17 +1505,27 @@ fn apply_packet(
     }
 }
 
+fn plan_network(next: &UnifiState, policy: &UnifiPolicy, effects: &mut Vec<UnifiEffect>) {
+    let (path, query) = if policy.integration_api {
+        let sites = "/proxy/network/integration/v1/sites";
+        let path = match next.scan.site_id {
+            Some(id) => format!("{sites}/{id}/clients"),
+            None => sites.to_string(),
+        };
+        (path, vec![("offset".into(), next.scan.offset.to_string()), ("limit".into(), "200".into())])
+    } else if let Ok(path) = network_clients_path(&policy.site, policy.legacy_network_api) {
+        (path, Vec::new())
+    } else {
+        return;
+    };
+    effects.push(UnifiEffect::HttpGet {
+        request: UnifiRequest { purpose: RequestPurpose::NetworkClients, path, query },
+    });
+}
+
 fn plan_poll(next: &mut UnifiState, policy: &UnifiPolicy, effects: &mut Vec<UnifiEffect>) {
     if policy.network_enabled {
-        if let Ok(path) = network_clients_path(&policy.site, policy.legacy_network_api) {
-            effects.push(UnifiEffect::HttpGet {
-                request: UnifiRequest {
-                    purpose: RequestPurpose::NetworkClients,
-                    path,
-                    query: Vec::new(),
-                },
-            });
-        }
+        plan_network(next, policy, effects);
     }
     if policy.protect_enabled
         && !next.protect_refused
@@ -1520,7 +1537,7 @@ fn plan_poll(next: &mut UnifiState, policy: &UnifiPolicy, effects: &mut Vec<Unif
         effects.push(UnifiEffect::HttpGet {
             request: UnifiRequest {
                 purpose: RequestPurpose::ProtectBootstrap,
-                path: protect_bootstrap_path(),
+                path: if policy.integration_api { "/proxy/protect/integration/v1/cameras".into() } else { protect_bootstrap_path() },
                 query: Vec::new(),
             },
         });
@@ -1554,35 +1571,41 @@ pub fn reduce(
             ensure_people(&mut next, policy, &mut effects);
         }
         UnifiInput::NetworkBody { body, at_ms } => {
-            if body.len() > MAX_BODY_BYTES {
-                console_failed(&mut next, FailureKind::Payload, &mut effects);
+            let table = if body.len() > MAX_BODY_BYTES {
+                Err(NetworkError::InvalidField)
+            } else if policy.integration_api {
+                next.scan.accept(&body, &policy.site)
             } else {
-                match parse_client_table(&body) {
-                    Ok(table) => {
-                        console_ok(&mut next, &mut effects);
-                        evaluate_presence(&mut next, policy, at_ms, &table, &mut effects);
-                    }
-                    Err(_) => console_failed(&mut next, FailureKind::Payload, &mut effects),
+                parse_client_table(&body).map(Some)
+            };
+            match table {
+                Ok(None) => plan_network(&next, policy, &mut effects),
+                Ok(Some(table)) => {
+                    console_ok(&mut next, &mut effects);
+                    evaluate_presence(&mut next, policy, at_ms, &table, &mut effects);
+                }
+                Err(_) => {
+                    next.scan = NetworkScan::default();
+                    console_failed(&mut next, FailureKind::Payload, &mut effects);
                 }
             }
         }
         UnifiInput::NetworkFailure { kind, .. } => {
+            next.scan = NetworkScan::default();
             console_failed(&mut next, kind, &mut effects);
         }
         UnifiInput::ProtectBootstrapBody { body, at_ms } => {
-            if body.len() > MAX_BODY_BYTES {
-                next.bootstrap_pending = false;
-                console_failed(&mut next, FailureKind::Payload, &mut effects);
+            let snapshot = (body.len() <= MAX_BODY_BYTES)
+                .then(|| parse_snapshot(&body, policy.integration_api).ok()).flatten();
+            if let Some(bootstrap) = snapshot {
+                if !policy.network_enabled {
+                    console_ok(&mut next, &mut effects);
+                }
+                apply_bootstrap(&mut next, policy, bootstrap, at_ms, &mut effects);
             } else {
-                match parse_bootstrap(&body) {
-                    Ok(bootstrap) => {
-                        console_ok(&mut next, &mut effects);
-                        apply_bootstrap(&mut next, policy, bootstrap, at_ms, &mut effects);
-                    }
-                    Err(_) => {
-                        next.bootstrap_pending = false;
-                        console_failed(&mut next, FailureKind::Payload, &mut effects);
-                    }
+                next.bootstrap_pending = false;
+                if !policy.network_enabled {
+                    console_failed(&mut next, FailureKind::Payload, &mut effects);
                 }
             }
         }
