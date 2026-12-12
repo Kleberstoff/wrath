@@ -12,9 +12,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 use tracing::debug;
 
-use crate::mdns::{
-    encode_mdns_ptr_query, parse_mdns_packet, MdnsServiceRecord, DEFAULT_MDNS_BROWSE_SERVICES,
-};
+use crate::catalog::DiscoveryCatalog;
+use crate::mdns::{encode_mdns_ptr_query, parse_mdns_packet, MdnsServiceRecord};
 use crate::schemas::{DiscoveryTransport, LostReason};
 use crate::ssdp::{encode_ssdp_msearch, parse_ssdp_packet, SsdpMessage, SsdpNotificationKind};
 
@@ -200,10 +199,11 @@ impl UdpMdnsListener {
             scope.into(),
             udp,
             target,
-            DEFAULT_MDNS_BROWSE_SERVICES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            if search {
+                DiscoveryCatalog::default_builtin().mdns_browse_services()
+            } else {
+                Vec::new()
+            },
             ACTIVE_BROWSE_INITIAL_INTERVAL,
             ACTIVE_BROWSE_MAX_INTERVAL,
         ))

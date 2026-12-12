@@ -318,7 +318,7 @@ fn found_rank(integration: &str) -> usize {
 
 /// Lists each physical device once. Announcements at one address for one integration (a
 /// device announcing several services, or an old and a new announcement) become one item,
-/// keeping the most recent and filling a missing model from the others. At an address where a
+/// keeping the most recent and filling missing names and models from the others. Where a
 /// device announces its own integration, its accessory-protocol entries (HomeKit, Matter) are
 /// dropped; with only accessory protocols, the first in [`ACCESSORY_PROTOCOLS`] is kept.
 /// Different integrations at one address (a home server running several services) stay.
@@ -345,6 +345,9 @@ pub fn one_per_device(items: Vec<FoundItem>) -> Vec<FoundItem> {
         {
             Some(seen) => {
                 seen.already_added |= item.already_added;
+                if seen.name == display_name(&seen.integration) {
+                    seen.name = item.name;
+                }
                 if seen.model.is_none() {
                     seen.model = item.model;
                 }
