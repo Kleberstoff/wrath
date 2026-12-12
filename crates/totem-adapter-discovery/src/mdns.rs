@@ -19,7 +19,7 @@ const CLASS_QU_BIT: u16 = 0x8000;
 
 const MAX_COMPRESSION_JUMPS: usize = 32;
 
-/// Recognized smart-home DNS-SD service types queried during optional active mDNS browsing.
+/// Legacy service list for explicit callers. Active browsing uses the discovery catalog.
 pub const DEFAULT_MDNS_BROWSE_SERVICES: &[&str] = &[
     "_hue._tcp.local",
     "_hap._tcp.local",

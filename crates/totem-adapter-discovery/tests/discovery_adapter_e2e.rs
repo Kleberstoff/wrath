@@ -34,10 +34,19 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
     let bus = EventBus::new("discovery-udp-test");
     let sup = Supervisor::new(Arc::clone(&bus));
 
+    let config = DiscoveryAdapterConfig::default();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mdns_listener = Arc::new(
-        UdpMdnsListener::bind_unicast("lan-mdns", SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .unwrap(),
+        UdpMdnsListener::bind_unicast_with_search(
+            "lan-mdns",
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            sender.local_addr().unwrap(),
+            config.catalog.mdns_browse_services(),
+            Duration::from_secs(60),
+            Duration::from_secs(1200),
+        )
+        .await
+        .unwrap(),
     );
     let ssdp_listener = Arc::new(
         UdpSsdpListener::bind_unicast("lan-ssdp", SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -48,10 +57,7 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
     let mdns_addr = mdns_listener.local_addr();
     let ssdp_addr = ssdp_listener.local_addr();
 
-    let adapter = Arc::new(DiscoveryAdapter::new(
-        DiscoveryAdapterConfig::default(),
-        vec![mdns_listener, ssdp_listener],
-    ));
+    let adapter = Arc::new(DiscoveryAdapter::new(config, vec![mdns_listener, ssdp_listener]));
 
     let observer = PrincipalId::new("/principals/observer").unwrap();
     bus.grants()
@@ -90,17 +96,28 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
 
     sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn totem_core::Adapter>)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(
-        sup.status(&adapter.manifest().principal),
-        Some(totem_core::AdapterStatus::Running),
-        "discovery adapter must be running"
-    );
+    let mut buf = [0; 2048];
+    let (len, from) = tokio::time::timeout(Duration::from_secs(2), sender.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, mdns_addr);
+    assert!(len <= 1472, "browse should fit in one standard IPv4 datagram");
+    for service in ["_sonos._tcp", "_airplay._tcp", "_companion-link._tcp"] {
+        let query = totem_adapter_discovery::encode_mdns_ptr_query(&[service], true);
+        let question = &query[12..];
+        assert!(buf[..len].windows(question.len()).any(|q| q == question), "{service}");
+    }
 
-    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-
-    // 1. Send real RFC 6762/6763 binary mDNS announcements for _hap._tcp, _matter._tcp, _esphomelib._tcp, _hue._tcp.
+    // 1. Send real RFC 6762/6763 binary mDNS announcements.
     let services = [
+        (
+            "_sonos._tcp.local",
+            "Den._sonos._tcp.local",
+            "den.local",
+            1400,
+            "totem-adapter-sonos",
+        ),
         (
             "_hap._tcp.local",
             "Porch-Lock._hap._tcp.local",
@@ -163,6 +180,12 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
             found.matched_adapters
         );
     }
+
+    assert_eq!(
+        sup.status(&adapter.manifest().principal),
+        Some(totem_core::AdapterStatus::Running),
+        "discovery adapter must be running"
+    );
 
     // 2. Send RFC 6762 goodbye packet (TTL = 0) for _hap._tcp -> discovery.lost@1!
     let goodbye = encode_mdns_response(&MdnsServiceRecord {
