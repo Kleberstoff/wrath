@@ -767,8 +767,9 @@ is the alternative.
 device's ESPHome configuration under `api: encryption: key`).
 
 **Devices that appear:** everything the device exposes: lights, switches, sensors, binary
-sensors, climate, covers and buttons. Energy receives power readings in W or kW as watts and
-energy readings in Wh or kWh as kilowatt-hours. The original sensor readings stay available.
+sensors, climate, covers and buttons. The hub reports W or kW as watts and Wh or kWh as
+kilowatt-hours alongside the original readings. To include a meter in [Energy](#energy), bind
+its sensor path (for example, `/esphome/sensor/meter`) to a role in `[[energy.bindings]]`.
 
 ```toml
 [esphome]
