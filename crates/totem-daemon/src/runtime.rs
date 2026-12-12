@@ -258,6 +258,7 @@ pub struct RunningDaemon {
     integration_runtime: Arc<IntegrationRuntime>,
     admin_done: tokio::sync::oneshot::Receiver<()>,
     rooms_done: Option<tokio::task::JoinHandle<()>>,
+    routine_writer: tokio::sync::oneshot::Sender<()>,
     #[cfg(test)]
     pub(crate) admin: std::sync::Weak<crate::admin::HubIntegrationAdmin>,
     revocation_stop_tx: watch::Sender<bool>,
@@ -486,6 +487,9 @@ impl RunningDaemon {
         // Supervisor entries disappear at signal time. The HTTP adapter alone
         // owns the bound-address sender until its connections and approvals exit.
         while self.http_bound.changed().await.is_ok() {}
+        // The flow engine joins interrupted runs and writes their marks after
+        // the stop signal. Keep the hub lock until the last writer has exited.
+        self.routine_writer.closed().await;
         let rooms_err = match self.rooms_done.take() {
             Some(writer) => writer.await.err().map(|e| adapter_failed("rooms", e)),
             None => None,
@@ -1643,13 +1647,18 @@ impl DaemonRuntime {
         // there yet.
         let (hub_started, routines_wait) = watch::channel(false);
         let routines_started = routines_wait.clone();
+        let (routine_writer, writing) = tokio::sync::oneshot::channel();
         if config.flows.enabled {
             let timing = RoutineTiming {
                 zone: home_zone,
                 started: routines_wait,
-                times_file: crate::home_time::routine_times_file(&config.daemon.data_dir),
+                store: StoredRoutines {
+                    state: Arc::clone(&state_store),
+                    times_file: crate::home_time::routine_times_file(&config.daemon.data_dir),
+                    _writing: writing,
+                },
             };
-            match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, &state_store, timing).await {
+            match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, timing).await {
                 Ok(flow_principal) => {
                     soft_parts.push(SoftPart::running("flows", vec![flow_principal]));
                     enabled_adapters.push("flows");
@@ -2001,6 +2010,7 @@ impl DaemonRuntime {
             integration_runtime,
             admin_done,
             rooms_done,
+            routine_writer,
             #[cfg(test)]
             admin: Arc::downgrade(&admin),
             revocation_stop_tx,
@@ -2429,7 +2439,12 @@ fn start_recorder_adapter(
 
 /// The state database as the routines engine's storage, and the file its handled times are
 /// kept in.
-struct StoredRoutines(Arc<StateStore>, std::path::PathBuf);
+struct StoredRoutines {
+    state: Arc<StateStore>,
+    times_file: std::path::PathBuf,
+    // The engine and its blocking writes share the store until persistence is done.
+    _writing: tokio::sync::oneshot::Receiver<()>,
+}
 
 impl std::fmt::Debug for StoredRoutines {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2439,27 +2454,27 @@ impl std::fmt::Debug for StoredRoutines {
 
 impl totem_adapter_flow::RoutineStore for StoredRoutines {
     fn save_flow(&self, spec: &FlowSpec) -> Result<(), String> {
-        self.0.upsert_flow(spec).map_err(|err| err.to_string())
+        self.state.upsert_flow(spec).map_err(|err| err.to_string())
     }
 
     fn remove_flow(&self, id: &str) -> Result<(), String> {
-        self.0.remove_flow(id).map(|_| ()).map_err(|err| err.to_string())
+        self.state.remove_flow(id).map(|_| ()).map_err(|err| err.to_string())
     }
 
     fn save_scene(&self, scene: &totem_adapter_flow::SceneSpec) -> Result<(), String> {
-        self.0.upsert_scene(scene).map_err(|err| err.to_string())
+        self.state.upsert_scene(scene).map_err(|err| err.to_string())
     }
 
     fn remove_scene(&self, id: &str) -> Result<(), String> {
-        self.0.remove_scene(id).map(|_| ()).map_err(|err| err.to_string())
+        self.state.remove_scene(id).map(|_| ()).map_err(|err| err.to_string())
     }
 
     fn load_schedule_marks(&self) -> Option<totem_adapter_flow::ScheduleMarks> {
-        crate::home_time::load_routine_times(&self.1)
+        crate::home_time::load_routine_times(&self.times_file)
     }
 
     fn save_schedule_marks(&self, marks: &totem_adapter_flow::ScheduleMarks) -> Result<(), String> {
-        crate::home_time::save_routine_times(&self.1, marks)
+        crate::home_time::save_routine_times(&self.times_file, marks)
     }
 }
 
@@ -2468,7 +2483,7 @@ impl totem_adapter_flow::RoutineStore for StoredRoutines {
 struct RoutineTiming {
     zone: totem_adapter_flow::HomeZone,
     started: watch::Receiver<bool>,
-    times_file: std::path::PathBuf,
+    store: StoredRoutines,
 }
 
 async fn start_flow_adapter(
@@ -2476,7 +2491,6 @@ async fn start_flow_adapter(
     grants: &Arc<GrantTable>,
     flows: &crate::config::FlowsSection,
     restore_report: &StartupRestoreReport,
-    state_store: &Arc<StateStore>,
     timing: RoutineTiming,
 ) -> Result<PrincipalId, DaemonError> {
     let mut merged: BTreeMap<String, FlowSpec> = BTreeMap::new();
@@ -2493,7 +2507,7 @@ async fn start_flow_adapter(
         .with_max_concurrent_requests(flows.max_concurrent_requests)
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
         // A routine or scene is written to the state database before it is answered as saved.
-        .with_store(Arc::new(StoredRoutines(Arc::clone(state_store), timing.times_file)))
+        .with_store(Arc::new(timing.store))
         // "7 AM" is the home's 7 AM, and no routine acts before the hub has started.
         .with_time_zone(timing.zone)
         .with_start_gate(timing.started)
