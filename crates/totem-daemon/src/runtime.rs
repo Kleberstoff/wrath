@@ -120,10 +120,12 @@ use totem_adapter_recorder::{
 use totem_adapter_room_presence::RoomPresenceAdapter;
 use totem_adapter_scheduler::build_scheduler_adapter;
 use totem_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
-use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
+use totem_adapter_sdk::{AdapterApp, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult};
 use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use totem_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
-use totem_adapter_solar::{build_solar_adapter_with_vault, MeterRole, SolarConfig, SolarDialect};
+use totem_adapter_solar::{
+    build_solar_adapter_with_vault, dsmr, MeterRole, SolarConfig, SolarDialect, SolarInput, SolarState,
+};
 use totem_adapter_sonoff::{build_sonoff_adapter_with_vault, SonoffConfig};
 use totem_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use totem_adapter_state::{
@@ -1177,20 +1179,11 @@ async fn start_integration(
         }
         "http" => start_http_adapter(supervisor, grants, section!(http)).await,
         "mqtt" => {
-            let mut mqtt = section!(mqtt).clone();
-            if let Some(password) = mqtt.password.as_deref() {
-                mqtt.password = Some(resolve_config_secret(
-                    vault,
-                    "mqtt.password",
-                    "/adapters/mqtt",
-                    password,
-                )?);
-            }
             let zigbee_enabled = config
                 .zigbee
                 .as_ref()
                 .is_some_and(|zigbee| zigbee.enabled && zigbee.mode == crate::config::ZigbeeMode::Z2m);
-            start_mqtt_adapter(supervisor, grants, &mqtt, zigbee_enabled).await
+            start_mqtt_adapter(supervisor, grants, section!(mqtt), vault, zigbee_enabled).await
         }
         "esphome" => {
             let mut esphome = section!(esphome).clone();
@@ -1289,7 +1282,7 @@ async fn start_integration(
             let history = config.daemon.camera_event_history();
             start_frigate_adapters(supervisor, grants, section!(frigate), vault, history).await
         }
-        "solar" => start_solar_adapters(supervisor, grants, section!(solar), vault).await,
+        "solar" => start_solar_adapters(supervisor, grants, section!(solar), config.mqtt.as_ref(), vault).await,
         "ev" => start_ev_adapters(supervisor, grants, section!(ev), vault).await,
         "irrigation" => {
             start_irrigation_adapters(supervisor, grants, section!(irrigation), vault).await
@@ -3546,15 +3539,41 @@ fn start_energy_adapter(
     Ok(())
 }
 
-async fn start_mqtt_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
+fn mqtt_egress(mqtt: &crate::config::MqttSection) -> EgressRule {
+    if mqtt.allowed_cidrs.is_empty() {
+        MqttAdapterConfig::default().egress
+    } else {
+        EgressRule::LocalOnly {
+            cidrs: mqtt.allowed_cidrs.clone(),
+        }
+    }
+}
+
+async fn mqtt_client_config(
     mqtt: &crate::config::MqttSection,
-    zigbee_enabled: bool,
-) -> Result<(), DaemonError> {
+    vault: Option<&Arc<VaultStore>>,
+    meter: Option<&SolarConfig>,
+) -> Result<RumqttcConfig, DaemonError> {
     let mut transport_config =
         RumqttcConfig::new(mqtt.client_id.clone(), mqtt.host.clone(), mqtt.port);
-    if let (Some(username), Some(password)) = (mqtt.username.clone(), mqtt.password.clone()) {
+    if let Some(meter) = meter {
+        let addr = tokio::time::timeout(
+            meter.request_timeout,
+            resolve_local_addr("solar", &mqtt.host, mqtt.port, &meter.egress_cidrs),
+        )
+        .await
+        .map_err(|_| adapter_failed("solar", "MQTT broker lookup timed out"))??;
+        let EgressRule::LocalOnly { cidrs } = mqtt_egress(mqtt) else {
+            return Err(adapter_failed("solar", "MQTT requires a local broker"));
+        };
+        if !ip_in_cidrs(addr.ip(), &cidrs) {
+            return Err(adapter_failed("solar", "Broker address outside mqtt.allowed_cidrs"));
+        }
+        transport_config.host = addr.ip().to_string();
+        transport_config.client_id = format!("{}-solar-{}", mqtt.client_id, meter.name);
+    }
+    if let (Some(username), Some(password)) = (&mqtt.username, &mqtt.password) {
+        let password = resolve_config_secret(vault, "mqtt.password", "/adapters/mqtt", password)?;
         transport_config = transport_config.with_credentials(username, password);
     }
     if mqtt.tls {
@@ -3574,20 +3593,24 @@ async fn start_mqtt_adapter(
         };
         transport_config = transport_config.with_tls(ca_pem);
     }
+    Ok(transport_config)
+}
+
+async fn start_mqtt_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    mqtt: &crate::config::MqttSection,
+    vault: Option<&Arc<VaultStore>>,
+    zigbee_enabled: bool,
+) -> Result<(), DaemonError> {
+    let transport_config = mqtt_client_config(mqtt, vault, None).await?;
     let transport: Arc<dyn MqttTransport> = Arc::new(RumqttcTransport::connect(transport_config));
 
-    let egress = if mqtt.allowed_cidrs.is_empty() {
-        MqttAdapterConfig::default().egress
-    } else {
-        EgressRule::LocalOnly {
-            cidrs: mqtt.allowed_cidrs.clone(),
-        }
-    };
     let skip_z2m_bridge_devices = mqtt.skip_z2m_bridge_devices.unwrap_or(zigbee_enabled);
     let config = MqttAdapterConfig {
         owned_prefix: TotemPath::new(&mqtt.owned_prefix)?,
         discovery_prefix: mqtt.discovery_prefix.clone(),
-        egress,
+        egress: mqtt_egress(mqtt),
         skip_z2m_bridge_devices,
         ..MqttAdapterConfig::default()
     };
@@ -6417,11 +6440,77 @@ async fn start_frigate_adapters(
     Ok(())
 }
 
+/// A subscription belongs to one run. Dropping the runner stops its MQTT event loop.
+fn mqtt_meter(
+    config: SolarConfig,
+    topic: String,
+    connect: impl Fn() -> Arc<dyn MqttTransport> + Send + Sync + 'static,
+) -> SdkResult<Arc<AdapterApp>> {
+    let app = config.app_builder()?.on_run(move |rt| {
+        let (config, topic, client) = (config.clone(), topic.clone(), connect());
+        async move {
+            let codec = config.codec();
+            let mut state = SolarState::default();
+            let mut shutdown = rt.shutdown();
+            config.apply_effects(&rt, codec.entered_mounts());
+            let stale = config.poll_interval.max(totem_adapter_solar::MIN_POLL_INTERVAL)
+                .saturating_mul(totem_adapter_solar::MAX_STALE_POLLS);
+            let expiry = tokio::time::sleep(stale);
+            tokio::pin!(expiry);
+            loop {
+                let input = tokio::select! {
+                    _ = shutdown.changed() => return Ok(()),
+                    _ = &mut expiry => {
+                        rt.not_connected("No meter telegram received");
+                        SolarInput::Reset
+                    }
+                    event = client.next_event() => match event {
+                        Some(MqttTransportEvent::Connected) => {
+                            tokio::select! {
+                                _ = shutdown.changed() => return Ok(()),
+                                result = client.subscribe(&topic, QoS::AtMostOnce) => {
+                                    result.map_err(|err| SdkError::handler("mqtt_subscribe", err.to_string()))?;
+                                }
+                            }
+                            continue;
+                        }
+                        Some(MqttTransportEvent::Disconnected { reason }) => {
+                            rt.not_connected(reason);
+                            continue;
+                        }
+                        Some(MqttTransportEvent::Message(msg)) => {
+                            if msg.topic != topic {
+                                continue;
+                            }
+                            let Some(bytes) = dsmr::telegram_payload(msg.payload) else { continue };
+                            SolarInput::DsmrTelegram { bytes }
+                        }
+                        None => return Err(SdkError::handler("mqtt_closed", "MQTT connection closed")),
+                    }
+                };
+                let (next, effects) = codec.reduce(&state, input);
+                state = next;
+                config.apply_effects(&rt, effects);
+                if let Some(reason) = codec.answered_otherwise(&state) {
+                    rt.answered_otherwise(reason);
+                    continue;
+                }
+                expiry.set(tokio::time::sleep(stale));
+                if state.polled {
+                    rt.connected();
+                }
+            }
+        }
+    }).build()?;
+    Ok(Arc::new(app))
+}
+
 /// Starts one read-only solar Adapter per declared device.
 async fn start_solar_adapters(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::SolarSection,
+    mqtt: Option<&crate::config::MqttSection>,
     vault_store: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
     let vault = vault_store
@@ -6451,7 +6540,13 @@ async fn start_solar_adapters(
                 ));
             }
         };
-        let mut config = SolarConfig::new(dialect, device.host.trim())
+        let broker = if device.transport.trim() == "mqtt" {
+            Some(mqtt.filter(|m| m.enabled).ok_or_else(|| adapter_failed("solar", "Enable [mqtt] first"))?)
+        } else {
+            None
+        };
+        let host = broker.map_or(device.host.trim(), |m| m.host.as_str());
+        let mut config = SolarConfig::new(dialect, host)
             .map_err(|err| adapter_failed("solar", err))?
             .with_name(device.name.trim())
             .with_owned_prefix(device.owned_prefix.trim())
@@ -6485,8 +6580,13 @@ async fn start_solar_adapters(
             config = config.with_local_ca_pem(pem.as_bytes().to_vec());
         }
 
-        let app = build_solar_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("solar", err))?;
+        let app = if let Some(broker) = broker {
+            let client = mqtt_client_config(broker, vault_store, Some(&config)).await?;
+            let topic = device.topic.clone().ok_or_else(|| adapter_failed("solar", "Missing MQTT topic"))?;
+            mqtt_meter(config.with_port(broker.port), topic, move || Arc::new(RumqttcTransport::connect(client.clone())))
+        } else {
+            build_solar_adapter_with_vault(config, Arc::clone(&vault))
+        }.map_err(|err| adapter_failed("solar", err))?;
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
         started.push((principal, app));
@@ -7550,7 +7650,7 @@ impl BambuMqttTransport {
     /// cannot move the connection to a non-LAN address between resolution and connect.
     async fn connect(options: BambuMqttOptions) -> Result<Self, DaemonError> {
         let address =
-            resolve_bambu_addr(&options.host, options.port, &options.allowed_cidrs).await?;
+            resolve_local_addr("bambu", &options.host, options.port, &options.allowed_cidrs).await?;
         let (tls, certificate_changed) = bambu_tls_config(
             options.tls_insecure,
             options.pinned_ca_pem_path.as_deref(),
@@ -7647,11 +7747,12 @@ impl BambuTransport for BambuMqttTransport {
     }
 }
 
-/// Resolves the printer host and requires every answer to fall inside the local CIDRs.
+/// Resolves the broker host and requires every answer to fall inside the local CIDRs.
 ///
 /// Failing closed on *any* out-of-policy answer is what stops a DNS rebind: the broker is dialled
 /// by the verified IP, never by the name.
-async fn resolve_bambu_addr(
+async fn resolve_local_addr(
+    adapter: &'static str,
     host: &str,
     port: u16,
     cidrs: &[String],
@@ -7660,19 +7761,19 @@ async fn resolve_bambu_addr(
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => tokio::net::lookup_host((host, port))
             .await
-            .map_err(|err| adapter_failed("bambu", format!("name resolution failed: {err}")))?
+            .map_err(|err| adapter_failed(adapter, format!("name resolution failed: {err}")))?
             .collect(),
     };
     let Some(first) = addresses.first().copied() else {
         return Err(adapter_failed(
-            "bambu",
+            adapter,
             "name resolution returned no addresses",
         ));
     };
     for address in &addresses {
         if !ip_in_cidrs(address.ip(), cidrs) {
             return Err(adapter_failed(
-                "bambu",
+                adapter,
                 format!(
                     "resolved address {} is outside the declared local CIDRs",
                     address.ip()
@@ -7808,6 +7909,61 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mqtt_meter_inherits_broker_auth_and_tls_but_has_its_own_client_id() {
+        let mut broker = crate::config::MqttSection {
+            host: "127.0.0.1".into(), port: 8883, tls: true,
+            username: Some("reader".into()), password: Some("fixture".into()),
+            ..Default::default()
+        };
+        let meter = SolarConfig::dsmr(&broker.host).unwrap();
+        let client = mqtt_client_config(&broker, None, Some(&meter)).await.unwrap();
+        assert!(client.tls && client.port == 8883);
+        assert_eq!(client.username, broker.username);
+        assert_eq!(client.password, broker.password);
+        assert_ne!(client.client_id, broker.client_id);
+        let second = meter.with_name("other");
+        assert_ne!(client.client_id, mqtt_client_config(&broker, None, Some(&second)).await.unwrap().client_id);
+        broker.allowed_cidrs = vec!["10.0.0.0/8".into()];
+        assert!(mqtt_client_config(&broker, None, Some(&second)).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mqtt_meter_accepts_only_whole_telegrams_and_resubscribes() {
+        use totem_adapter_mqtt::MockMqttBroker;
+        use totem_adapter_sdk::TestHarness;
+
+        let broker = MockMqttBroker::new();
+        let client = broker.connect_client();
+        let id = client.client_id();
+        let topic = "han/Raw";
+        let config = SolarConfig::dsmr("127.0.0.1").unwrap();
+        let app = mqtt_meter(config, topic.into(), move || client.clone()).unwrap();
+        let harness = TestHarness::new();
+        let _handle = harness.mount_app(app).await.unwrap();
+        assert_eq!(broker.subscriptions_for(id), [topic.to_string()].into());
+        let frame = |kwh| {
+            let text = format!("/HAN\r\n1-0:1.8.0({kwh}*kWh)\r\n!");
+            format!("{text}{:04X}\r\n", dsmr::crc16_arc(text.as_bytes()))
+        };
+        let other = frame(9);
+        broker.publish_str("han/raw", &other, false);
+        for junk in [r#"{"status":"ok"}"#, "ok", "/HAN", &other[..other.len()-3],
+            &other[4..], &other.replace("9*kWh", "3*kWh"), &format!("{other}trailing")]
+        {
+            broker.publish_str(topic, junk, false);
+        }
+        broker.publish_str(topic, frame(11), false);
+        let read = || harness.next_fact_matching(
+            "/solar-dsmr/grid-import", SchemaName::parse("energy@1").unwrap(), Duration::from_secs(1)
+        );
+        assert_eq!(read().await.unwrap().payload["kwh"], 11.0);
+        broker.simulate_reconnect(id);
+        broker.publish_str(topic, frame(12), true);
+        assert_eq!(read().await.unwrap().payload["kwh"], 12.0);
+        harness.shutdown();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn homekit_mdns_survives_lag_and_unsubscribes_on_either_close() {

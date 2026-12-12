@@ -1942,7 +1942,7 @@ max_active_candidates = 128
         }
 
         if let Some(section) = &self.solar {
-            validate_solar_section(section, &mut adapter_names)?;
+            validate_solar_section(section, self.mqtt.as_ref(), &mut adapter_names)?;
         }
 
         if let Some(section) = &self.ev {
@@ -8100,6 +8100,10 @@ pub struct SolarDevice {
     pub owned_prefix: String,
     /// Which local protocol the device speaks: `"envoy"`, `"sunspec"` or `"dsmr"`.
     pub dialect: String,
+    /// DSMR reader connection: a TCP bridge or an exact topic on the configured MQTT broker.
+    pub transport: String,
+    /// Raw meter telegram topic for MQTT.
+    pub topic: Option<String>,
     /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
     pub host: String,
     /// Device port; `0` means the dialect's default port.
@@ -8131,6 +8135,8 @@ impl Default for SolarDevice {
             name: String::new(),
             owned_prefix: String::new(),
             dialect: "envoy".to_string(),
+            transport: "tcp".to_string(),
+            topic: None,
             host: String::new(),
             port: 0,
             scheme: "https".to_string(),
@@ -8155,6 +8161,8 @@ impl fmt::Debug for SolarDevice {
             .field("name", &self.name)
             .field("owned_prefix", &self.owned_prefix)
             .field("dialect", &self.dialect)
+            .field("transport", &self.transport)
+            .field("topic", &self.topic)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("scheme", &self.scheme)
@@ -10754,6 +10762,7 @@ fn validate_frigate_section(
 
 fn validate_solar_section(
     section: &SolarSection,
+    mqtt: Option<&MqttSection>,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
     let mut prefixes: HashSet<String> = HashSet::new();
@@ -10782,7 +10791,33 @@ fn validate_solar_section(
             &["envoy", "sunspec", "dsmr"],
             &format!("{field}.dialect"),
         )?;
-        totem_adapter_solar::net_policy::validate_host(device.host.trim()).map_err(|err| {
+        require_one_of(&device.transport, &["tcp", "mqtt"], &format!("{field}.transport"))?;
+        let host = if device.transport.trim() == "mqtt" {
+            if device.dialect.trim() != "dsmr" || !device.host.is_empty() || device.port != 0
+                || device.secret_handle.is_some() || device.pinned_ca_pem.is_some()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.transport = mqtt requires dsmr and uses the host, port and credentials from [mqtt]"
+                )));
+            }
+            let topic = device.topic.as_deref().unwrap_or_default();
+            if topic.len() > u16::MAX as usize || topic.starts_with("$share/") || topic.starts_with("$queue/")
+                || topic.chars().any(char::is_control)
+                || totem_adapter_mqtt::discovery::validate_concrete_mqtt_topic("topic", topic).is_err()
+            {
+                return Err(ConfigError::Validation(format!("{field}.topic must be one exact MQTT topic")));
+            }
+            let broker = mqtt.filter(|broker| broker.enabled).ok_or_else(|| {
+                ConfigError::Validation(format!("{field}.transport = mqtt requires an enabled [mqtt] broker"))
+            })?;
+            broker.host.as_str()
+        } else {
+            if device.topic.is_some() {
+                return Err(ConfigError::Validation(format!("{field}.topic requires transport = mqtt")));
+            }
+            device.host.trim()
+        };
+        totem_adapter_solar::net_policy::validate_host(host).map_err(|err| {
             ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
         })?;
         // Port `0` means the dialect's default port, which the shell applies.

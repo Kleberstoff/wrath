@@ -957,12 +957,12 @@ inverters and meters that speak SunSpec over Modbus, and smart meters with a P1 
 per device. It only reads.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Solar and smart
-meters**. It asks for each device's name, address and type, and an access token for an Enphase
-gateway. Select **Add another device** for each one after the first. The configuration file below
-is the alternative.
+meters**. Choose a type and enter the address. Leave **Port** blank to use the default.
+For a smart meter reader that publishes to MQTT, add [MQTT](#mqtt) first, then choose
+**MQTT broker** and enter the exact topic instead of an address and port.
 
-**You need:** each device's address. An Enphase gateway also needs its access token, saved in
-the vault.
+**You need:** the device's address or its MQTT topic. An Enphase gateway also needs its access
+token, saved in the vault.
 
 **Devices that appear:** power and energy readings for production, consumption and the grid,
 and battery level where there is one. From the moment a device is added, before it answers, it
@@ -993,10 +993,39 @@ totemd vault seal-secret --adapter /adapters/roof --name envoy_token --kind pass
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `dialect` | `"envoy"` | `"envoy"`, `"sunspec"` or `"dsmr"`. |
-| `host` | none | The device's address. |
+| `host` | none | Device address for direct connections. Omit for MQTT. |
+| `port` | `0` | Direct connection port in `[[solar.devices]]`. Zero or omitted selects Envoy 443, SunSpec 502 or DSMR 1502. |
+| `transport` | `"tcp"` | DSMR: a serial-to-TCP bridge or `"mqtt"` for a reader on the enabled `[mqtt]` broker. |
+| `topic` | none | Required for MQTT. One case-sensitive topic without wildcards. |
 | `meter_role` | `"grid"` | For a SunSpec meter: what it measures. |
 | `secret_handle` | none | The Envoy access token from the vault. |
-| `poll_interval_secs` | built in | How often to read the device. |
+| `poll_interval_secs` | `15` | How often to poll. For MQTT the meter is marked offline after four intervals without a valid telegram. |
+
+For a P1/HAN reader that publishes to MQTT, add a device to the enabled solar section.
+If you already have an `[mqtt]` section, keep it and add just the `[[solar.devices]]` entry.
+
+```toml
+[mqtt]
+enabled = true
+host = "192.168.1.20"
+allowed_cidrs = ["192.168.1.20/32"]
+
+[[solar.devices]]
+name = "grid"
+owned_prefix = "/solar/grid"
+dialect = "dsmr"
+transport = "mqtt"
+topic = "meter/telegram"
+```
+
+The reader must publish one complete raw telegram per message, from `/` through `!` and the
+four checksum digits. Totem skips status messages and fragments and checks the CRC before
+using any reading. The meter uses the broker's port, sign-in and TLS settings with its own
+client ID. Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
+the certificate must cover that IP address because Totem connects to the checked IP.
+
+For both connections, import and export use the billing totals `1-0:1.8.0` and `1-0:2.8.0`
+in kWh. If one is missing, Totem adds tariffs 1 and 2 for that direction when both are present.
 
 ### EV chargers
 
