@@ -1226,12 +1226,16 @@ fn upsert_camera(
     mount(
         &path,
         &mut track.mounted,
-        vec![
-            UnifiSchema::Motion,
-            UnifiSchema::Detection,
-            UnifiSchema::DoorbellRing,
-            UnifiSchema::CameraStatus,
-        ],
+        if policy.integration_api {
+            vec![UnifiSchema::CameraStatus]
+        } else {
+            vec![
+                UnifiSchema::Motion,
+                UnifiSchema::Detection,
+                UnifiSchema::DoorbellRing,
+                UnifiSchema::CameraStatus,
+            ]
+        },
         effects,
     );
     Some(path)

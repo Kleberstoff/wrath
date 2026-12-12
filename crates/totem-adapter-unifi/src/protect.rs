@@ -261,10 +261,14 @@ pub(crate) fn parse_snapshot(bytes: &[u8], integration: bool) -> Result<ProtectB
         if !is_valid_id(id) {
             continue;
         }
-        parsed.push(ProtectCamera {
-            id: id.to_string(),
-            fields: camera_fields(camera),
-        });
+        let fields = camera_fields(camera);
+        let fields = if integration {
+            let Some(online) = fields.online else { continue };
+            CameraFields { name: fields.name, online: Some(online), ..Default::default() }
+        } else {
+            fields
+        };
+        parsed.push(ProtectCamera { id: id.to_string(), fields });
     }
 
     let last_update_id = match value.get("lastUpdateId") {
