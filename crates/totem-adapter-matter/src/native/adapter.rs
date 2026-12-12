@@ -552,7 +552,6 @@ struct NativeShared {
     topology: RwLock<NativeTopology>,
     local_addr: RwLock<Option<SocketAddr>>,
     action_tx: RwLock<Option<mpsc::Sender<ShellAction>>>,
-    controller_thing: RwLock<Option<ThingHandle>>,
     initialized: Mutex<Option<InitializedShell>>,
     next_request_id: AtomicU64,
 }
@@ -809,7 +808,6 @@ impl NativeMatterAdapter {
             topology: RwLock::new(NativeTopology::default()),
             local_addr: RwLock::new(None),
             action_tx: RwLock::new(None),
-            controller_thing: RwLock::new(None),
             initialized: Mutex::new(None),
             next_request_id: AtomicU64::new(0),
         });
@@ -1092,9 +1090,7 @@ impl Adapter for NativeMatterAdapter {
         ctx: AdapterContext,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        let res = self.app.run(ctx, shutdown).await;
-        mark_controller_down(&self.handle.shared);
-        res
+        self.app.run(ctx, shutdown).await
     }
 }
 
@@ -1495,10 +1491,13 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
         if let Err(err) = names::publish(&ctrl, "Matter Controller") {
             warn!(error = %err, "could not publish name for Matter controller");
         }
-        if let Err(err) = ctrl.emit_typed(&AvailabilityState::up()) {
+        if let Err(err) = rt.ctx().emit_lifecycle(
+            ctrl.id(), ctrl.path().clone(), schemas::availability(),
+            serde_json::to_value(AvailabilityState::up())?,
+            serde_json::to_value(AvailabilityState::down())?,
+        ) {
             warn!(error = %err, "could not publish availability for Matter controller");
         }
-        *shared.controller_thing.write() = Some(ctrl);
     }
     info!(
         local_addr = %bound,
@@ -1508,35 +1507,11 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
     Ok(())
 }
 
-fn mark_controller_down(shared: &NativeShared) {
-    if let Some(ctrl) = shared.controller_thing.write().take() {
-        if let Err(err) = ctrl.emit_typed(&AvailabilityState::down()) {
-            debug!(
-                error = %err,
-                "could not publish down availability for Matter controller on shutdown"
-            );
-        }
-    }
-}
-
-struct ControllerAvailabilityGuard {
-    shared: Arc<NativeShared>,
-}
-
-impl Drop for ControllerAvailabilityGuard {
-    fn drop(&mut self) {
-        mark_controller_down(&self.shared);
-    }
-}
-
 async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkResult<()> {
     let Some(shell) = shared.initialized.lock().take() else {
         return Err(SdkError::Protocol(
             "native Matter shell was not initialized".to_string(),
         ));
-    };
-    let _controller_avail_guard = ControllerAvailabilityGuard {
-        shared: Arc::clone(&shared),
     };
 
     let InitializedShell {
@@ -1740,7 +1715,6 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
     }
 
     // Clean shutdown: detach channel, clear live topology, and wake waiting callers.
-    // (_controller_avail_guard emits availability@1 = down on drop, including task abort.)
     *shared.action_tx.write() = None;
     *shared.local_addr.write() = None;
     {
