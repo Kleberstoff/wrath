@@ -244,6 +244,78 @@ fn row_from_json(value: &Value) -> Result<ClientRow, NetworkError> {
     })
 }
 
+// Sites and connected clients use the same envelope. Never interpret an incomplete
+// snapshot, a non-advancing page or a changed result count as proof of absence.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    offset: usize,
+    limit: usize,
+    count: usize,
+    total_count: usize,
+    data: Vec<Value>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct NetworkScan {
+    pub site_id: Option<uuid::Uuid>,
+    pub offset: usize,
+    total: Option<usize>,
+    rows: Vec<ClientRow>,
+}
+
+impl NetworkScan {
+    pub fn accept(&mut self, bytes: &[u8], site: &str) -> Result<Option<ClientTable>, NetworkError> {
+        let page: Page = serde_json::from_slice(bytes).map_err(|_| NetworkError::InvalidJson)?;
+        let end = self.offset.saturating_add(page.data.len());
+        if page.offset != self.offset || page.count != page.data.len()
+            || page.count > page.limit || page.total_count > MAX_CLIENT_ROWS
+            || self.total.is_some_and(|n| n != page.total_count)
+            || end > page.total_count || (page.count == 0 && end < page.total_count)
+        {
+            return Err(NetworkError::InvalidField);
+        }
+        self.offset = end;
+        self.total = Some(page.total_count);
+        if self.site_id.is_none() {
+            if let Some(row) = page.data.iter().find(|row| row.get("internalReference").and_then(Value::as_str) == Some(site)) {
+                self.site_id = Some(row.get("id").and_then(Value::as_str)
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok()).ok_or(NetworkError::InvalidField)?);
+                self.offset = 0;
+                self.total = None;
+            } else if end == page.total_count {
+                return Err(NetworkError::MissingData);
+            }
+            return Ok(None);
+        }
+        for row in page.data {
+            let wired = match row.get("type").and_then(Value::as_str) {
+                Some("WIRED") => true,
+                Some("WIRELESS") => false,
+                _ => continue,
+            };
+            let Some(mac) = row.get("macAddress").and_then(Value::as_str)
+                .and_then(|text| MacAddress::parse(text).ok())
+            else {
+                continue;
+            };
+            self.rows.push(ClientRow {
+                mac,
+                wired: Some(wired),
+                hostname: bounded_text(row.get("name"), MAX_HOSTNAME_LEN).ok().flatten(),
+                address: bounded_text(row.get("ipAddress"), MAX_ADDRESS_LEN).ok().flatten(),
+                essid: None,
+            });
+        }
+        if end < page.total_count {
+            return Ok(None);
+        }
+        self.offset = 0;
+        self.total = None;
+        Ok(Some(ClientTable::from_rows(std::mem::take(&mut self.rows))))
+    }
+}
+
 /// Parses one `stat/sta` response body.
 ///
 /// A controller that answers with its error envelope (`meta.rc` anything but `ok`) is refused
@@ -286,6 +358,27 @@ pub fn parse_client_table(bytes: &[u8]) -> Result<ClientTable, NetworkError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn integration_pagination_counts_skipped_rows_and_keeps_usable_clients() {
+        let mut scan = NetworkScan { site_id: Some(uuid::Uuid::nil()), ..Default::default() };
+        let first = json!({"offset":0,"limit":4,"count":4,"totalCount":5,"data":[
+            {"type":"NEW","macAddress":"001122334455"},
+            {"type":"WIRED"},
+            {"type":"WIRELESS","macAddress":"invalid"},
+            {"type":"WIRED","macAddress":"001122334466","name":"x".repeat(65),"ipAddress":"bad\ntext"}
+        ]});
+        assert_eq!(scan.accept(first.to_string().as_bytes(), "default"), Ok(None));
+        let last = json!({"offset":4,"limit":4,"count":1,"totalCount":5,"data":[
+            {"type":"WIRELESS","macAddress":"aa:bb:cc:dd:ee:ff","name":"phone"}
+        ]});
+        let table = scan.accept(last.to_string().as_bytes(), "default").unwrap().unwrap();
+        assert_eq!(table.len(), 2);
+        let wired = table.get(&MacAddress::parse("001122334466").unwrap()).unwrap();
+        assert_eq!((&wired.hostname, &wired.address), (&None, &None));
+        let phone = table.get(&MacAddress::parse("aabbccddeeff").unwrap()).unwrap();
+        assert_eq!((phone.wired, phone.hostname.as_deref()), (Some(false), Some("phone")));
+    }
 
     #[test]
     fn parses_the_three_accepted_mac_spellings() {

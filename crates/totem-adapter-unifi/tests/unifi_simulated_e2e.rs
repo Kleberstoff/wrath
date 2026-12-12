@@ -376,6 +376,33 @@ async fn an_unreachable_console_is_reported_down_and_never_publishes_presence() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_after_startup_times_out_does_not_stop_polling() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = UnifiAdapterConfig::new()
+        .with_console("127.0.0.1", listener.local_addr().unwrap().port())
+        .with_cleartext_loopback(true)
+        .with_protect(false)
+        .with_intervals(Duration::from_millis(50), Duration::from_millis(100));
+    let adapter = UnifiAdapter::build(config, credential()).unwrap();
+    let harness = TestHarness::new();
+    // Hold the response until the bounded startup wait has returned.
+    harness.mount_app(adapter.app()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (status, body) in [("401 Unauthorized", ""), ("200 OK", r#"{"data":[]}"#)] {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while socket.read_line(&mut headers).await.unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+            assert!(headers.starts_with("GET /proxy/network/api/s/default/stat/sta "));
+            let reply = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    }).await.unwrap();
+    let up = harness.next_fact_matching(CONSOLE_PATH, availability(), Duration::from_secs(5)).await.unwrap();
+    assert_eq!(up.payload["status"], "up");
+    harness.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_public_console_address_is_refused_before_any_connection() {
     let config = UnifiAdapterConfig::new().with_console("203.0.113.9", 443);
     assert!(

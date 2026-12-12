@@ -7279,6 +7279,8 @@ pub struct UnifiSection {
     pub site: String,
     /// Whether the self-hosted Network API shape without the UniFi OS proxy prefix is used.
     pub legacy_network_api: bool,
+    /// Poll local UniFi OS integration v1 resources using an API key.
+    pub integration_api: bool,
     /// Whether the Network client table is polled.
     pub network: bool,
     /// Whether Protect bootstrap and the updates socket are used.
@@ -7299,7 +7301,7 @@ pub struct UnifiSection {
     pub request_timeout_secs: u64,
     /// Connect timeout in seconds.
     pub connect_timeout_secs: u64,
-    /// How long startup waits for the first Thing, in seconds.
+    /// How long startup waits for a valid primary console response, in seconds.
     pub startup_wait_secs: u64,
     /// Cap on one response body, in bytes.
     pub max_response_bytes: usize,
@@ -7329,6 +7331,7 @@ impl Default for UnifiSection {
             console_port: totem_adapter_unifi::UNIFI_DEFAULT_HTTPS_PORT,
             site: totem_adapter_unifi::DEFAULT_SITE.to_string(),
             legacy_network_api: false,
+            integration_api: false,
             network: true,
             protect: true,
             tracked_clients: Vec::new(),
@@ -7366,6 +7369,7 @@ impl fmt::Debug for UnifiSection {
             .field("console_port", &self.console_port)
             .field("site", &self.site)
             .field("legacy_network_api", &self.legacy_network_api)
+            .field("integration_api", &self.integration_api)
             .field("network", &self.network)
             .field("protect", &self.protect)
             .field("tracked_clients", &self.tracked_clients)

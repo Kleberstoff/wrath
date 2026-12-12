@@ -193,9 +193,7 @@ pub fn load_routine_times(file: &FsPath) -> Option<ScheduleMarks> {
 /// Writes the kept times whole, through a file beside it, so a stop mid-write keeps the old.
 pub fn save_routine_times(file: &FsPath, marks: &ScheduleMarks) -> Result<(), String> {
     let body = serde_json::to_vec_pretty(marks).map_err(|err| err.to_string())?;
-    let partial = file.with_extension("json.partial");
-    std::fs::write(&partial, body).map_err(|err| err.to_string())?;
-    std::fs::rename(&partial, file).map_err(|err| err.to_string())
+    crate::managed::write_private(file, &body).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -227,16 +225,23 @@ mod tests {
 
     #[test]
     fn kept_times_survive_a_restart_and_a_broken_file_is_not_trusted() {
-        let dir = std::env::temp_dir().join(format!("totem-routine-times-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = routine_times_file(&dir);
+        let dir = tempfile::tempdir().unwrap();
+        let file = routine_times_file(dir.path());
         assert_eq!(load_routine_times(&file), None);
         let mut marks = ScheduleMarks::default();
         marks.claim("flow-porch", Utc.with_ymd_and_hms(2026, 12, 5, 7, 0, 9).unwrap());
         save_routine_times(&file, &marks).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = || file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(), 0o600);
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            save_routine_times(&file, &marks).unwrap();
+            assert_eq!(mode(), 0o600);
+        }
         assert_eq!(load_routine_times(&file), Some(marks));
         std::fs::write(&file, "{ not json").unwrap();
         assert_eq!(load_routine_times(&file), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

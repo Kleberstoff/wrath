@@ -742,6 +742,95 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
     daemon.shutdown().await.expect("clean shutdown");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unifi_add_pins_before_credentials_and_refuses_a_replacement_certificate() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let console = || {
+        let pair = rcgen::generate_simple_self_signed(vec!["unifi.local".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(pair.key_pair.serialize_der());
+        let tls = rustls::ServerConfig::builder().with_no_client_auth()
+            .with_single_cert(vec![pair.cert.der().clone()], key.into()).unwrap();
+        (tokio_rustls::TlsAcceptor::from(Arc::new(tls)), pair.cert.pem())
+    };
+    let (tls, pem) = console();
+    let sites = ("/proxy/network/integration/v1/sites?offset=0&limit=200", r#"{"count":1,"offset":0,"limit":200,"totalCount":1,"data":[{"id":"00000000-0000-0000-0000-000000000001","internalReference":"default","name":"Site"}]}"#);
+    let clients = ("/proxy/network/integration/v1/sites/00000000-0000-0000-0000-000000000001/clients?offset=0&limit=200", r#"{"count":0,"offset":0,"limit":200,"totalCount":0,"data":[]}"#);
+    let respond = async |(route, body): (&str, &str)| {
+        let mut socket = BufReader::new(tls.accept(listener.accept().await.unwrap().0).await.unwrap());
+        let mut headers = String::new();
+        while socket.read_line(&mut headers).await.unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
+        if route.is_empty() {
+            assert!(headers.is_empty(), "no request during certificate learning");
+            return;
+        }
+        assert!(headers.starts_with(&format!("GET {route} ")));
+        assert!(headers.to_lowercase().contains("x-api-key: fixture-key\r\n"));
+        let status = if body.is_empty() { "401 Unauthorized" } else { "200 OK" };
+        socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    };
+    let serve = async {
+        for request in [("", ""), sites, clients, ("/proxy/protect/integration/v1/cameras", "")] {
+            respond(request).await;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = DaemonRuntime::start(load(dir.path())).await.unwrap();
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let path = "/v1/integrations/unifi";
+    let add = || api.post(path, json!({"values":{"host":"127.0.0.1","port":port,"api_key":"fixture-key"}}));
+    let refused = async { drop(listener.accept().await.unwrap()) };
+    let ((status, problem), ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(add(), refused) }).await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert!(problem["error"]["message"].as_str().unwrap().contains("certificate"));
+    let owner = PrincipalId::new("/adapters/unifi").unwrap();
+    assert!(daemon.vault_store().unwrap().list_metadata(Some(&owner)).unwrap().is_empty());
+    assert!(!dir.path().join("integrations/unifi.toml").exists());
+    let ((status, added), ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(add(), serve) }).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(api.status_of("unifi").await.unwrap()["state"], "running");
+    let saved = || std::fs::read_to_string(dir.path().join("integrations/unifi.toml")).unwrap();
+    let original = saved();
+    assert!(original.contains("BEGIN CERTIFICATE") && !original.contains("fixture-key"));
+    let edit = |enabled| api.call(reqwest::Method::PATCH, path, Some(json!({"enabled":enabled})));
+    assert_eq!(edit(false).await.0, StatusCode::OK);
+    let replaced = async || {
+        assert!(console().0.accept(listener.accept().await.unwrap().0).await.is_err());
+    };
+    let ((_, changed), ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(edit(true), replaced()) }).await.unwrap();
+    assert!(changed["integration"]["message"].as_str().unwrap().contains("certificate may have changed"), "{changed}");
+    assert_eq!(saved(), original);
+    daemon.shutdown().await.unwrap();
+
+    // A configured person mounts immediately, before the first TLS handshake.
+    use totem_adapter_unifi::{UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential};
+    for (replacement, reason) in [(true, "certificate was rejected"), (false, "refused the credential")] {
+        let mut config = UnifiAdapterConfig::new().with_console("127.0.0.1", port)
+            .with_pinned_ca_pem(pem.as_bytes()).with_protect(false)
+            .with_tracked_client("aa:bb:cc:dd:ee:ff", "ada");
+        config.integration_api = true;
+        let key = UnifiCredential::from_token("secret://unifi/api-key", UnifiAuthKind::ApiKey, "fixture-key");
+        let adapter = UnifiAdapter::build(config, key).unwrap();
+        let harness = totem_adapter_sdk::TestHarness::new();
+        let reject = async {
+            if replacement {
+                replaced().await;
+            } else {
+                respond(sites).await;
+                respond((clients.0, "")).await;
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(harness.mount_app(adapter.app()), reject)
+        }).await.unwrap();
+        let error = result.expect_err("startup must reject the primary failure");
+        assert!(error.to_string().contains(reason), "{error}");
+        harness.shutdown();
+    }
+}
+
 /// Stands in for one connection to each printer: answers with a fixed certificate fingerprint
 /// for the addresses it knows and fails for the rest, counting what it was asked.
 struct FixedCertificates {

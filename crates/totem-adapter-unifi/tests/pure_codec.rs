@@ -538,6 +538,7 @@ fn presence_uses_join_and_leave_hysteresis() {
         at_ms: 1_000,
     });
     assert!(!first.iter().any(is_presence_fact));
+    reducer.reduce(UnifiInput::PollTick { at_ms: 5_999 });
     let confirmed = reducer.reduce(UnifiInput::NetworkBody {
         body: client_body("aa:bb:cc:dd:ee:ff"),
         at_ms: 6_000,
@@ -548,20 +549,81 @@ fn presence_uses_join_and_leave_hysteresis() {
         .expect("a home fact");
     assert_eq!(state, "home");
 
+    let tick = reducer.reduce(UnifiInput::PollTick { at_ms: 66_000 });
+    assert!(!tick.iter().any(is_presence_fact));
+    reducer.reduce(UnifiInput::NetworkFailure { at_ms: 66_001, kind: FailureKind::Timeout });
+    let recovery = reducer.reduce(UnifiInput::NetworkBody {
+        body: client_body("aa:bb:cc:dd:ee:ff"),
+        at_ms: 67_000,
+    });
+    assert!(!recovery.iter().any(is_presence_fact));
+
     // The client disappears; the leave window is 60s by default.
     let early = reducer.reduce(UnifiInput::NetworkBody {
         body: client_body("11:22:33:44:55:66"),
-        at_ms: 30_000,
+        at_ms: 90_000,
     });
     assert!(!early.iter().any(is_presence_fact));
     let late = reducer.reduce(UnifiInput::NetworkBody {
         body: client_body("11:22:33:44:55:66"),
-        at_ms: 70_000,
+        at_ms: 130_000,
     });
     assert_eq!(
         late.iter().find_map(presence_state),
         Some("away".to_string())
     );
+}
+
+#[test]
+fn absence_needs_a_table_and_protect_refusal_does_not_break_network() {
+    let mut reducer = UnifiReducer::new(policy());
+    let empty = |at_ms| UnifiInput::NetworkBody { at_ms, body: br#"{"data":[]}"#.to_vec() };
+    assert!(!reducer.reduce(UnifiInput::PollTick { at_ms: 0 }).iter().any(is_presence_fact));
+    assert_eq!(reducer.reduce(empty(1)).iter().find_map(presence_state).as_deref(), Some("away"));
+    assert!(!reducer.reduce(empty(2)).iter().any(is_presence_fact));
+    reducer.reduce(UnifiInput::ProtectFailure { at_ms: 3, kind: FailureKind::Unauthorized });
+    assert_eq!(reducer.state().console_failures(), 0);
+    let tick = reducer.reduce(UnifiInput::PollTick { at_ms: 4 });
+    assert!(!tick.iter().any(|e| matches!(e, UnifiEffect::HttpGet { request } if request.purpose == RequestPurpose::ProtectBootstrap)));
+    assert_eq!(reducer.reduce(UnifiInput::NetworkBody { at_ms: 5, body: client_body("aa:bb:cc:dd:ee:ff") }).iter().find_map(presence_state).as_deref(), Some("home"));
+}
+
+#[test]
+fn integration_pages_only_publish_complete_tables_and_poll_camera_status() {
+    let mut p = policy();
+    p.integration_api = true;
+    let mut r = UnifiReducer::new(p);
+    let tick = r.reduce(UnifiInput::PollTick { at_ms: 0 });
+    let requests = |effects: &[UnifiEffect]| effects.iter().filter_map(|e| match e {
+        UnifiEffect::HttpGet { request } => Some(request.clone()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let planned = requests(&tick);
+    assert_eq!(planned[0].path, "/proxy/network/integration/v1/sites");
+    assert_eq!(planned[1].path, "/proxy/protect/integration/v1/cameras");
+    let page = |offset, total, row| UnifiInput::NetworkBody {
+        at_ms: 1,
+        body: json!({"offset":offset,"limit":1,"count":1,"totalCount":total,"data":[row]}).to_string().into_bytes(),
+    };
+    let id = "00000000-0000-0000-0000-000000000001";
+    let sites = r.reduce(page(0, 2, json!({"id":id,"internalReference":"other"})));
+    assert_eq!(requests(&sites)[0].query[0].1, "1");
+    let clients = r.reduce(page(1, 2, json!({"id":id,"internalReference":"default"})));
+    assert_eq!(requests(&clients)[0].path, format!("/proxy/network/integration/v1/sites/{id}/clients"));
+    let first = r.reduce(page(0, 2, json!({"type":"VPN"})));
+    assert!(!first.iter().any(is_presence_fact));
+    assert_eq!(requests(&first)[0].query[0].1, "1");
+    let last = r.reduce(page(1, 2, json!({"type":"WIRELESS","macAddress":"aa:bb:cc:dd:ee:ff"})));
+    assert_eq!(last.iter().find_map(presence_state).as_deref(), Some("home"));
+    let cameras = r.reduce(UnifiInput::ProtectBootstrapBody {
+        at_ms: 2, body: br#"[{"id":"camera-1","name":null,"state":"DISCONNECTED"}]"#.to_vec(),
+    });
+    assert!(cameras.iter().any(|e| matches!(e, UnifiEffect::EmitFact { fact: UnifiFact::CameraStatus(s), .. } if !s.online)));
+    assert!(!cameras.iter().any(|e| matches!(e, UnifiEffect::OpenUpdates { .. })));
+    assert_eq!(requests(&r.reduce(UnifiInput::PollTick { at_ms: 3 })).len(), 2);
+    let malformed = r.reduce(page(1, 2, json!({"type":"VPN"})));
+    assert!(!malformed.iter().any(is_presence_fact));
+    assert_eq!(r.state().console_failures(), 1);
 }
 
 fn is_presence_fact(effect: &UnifiEffect) -> bool {

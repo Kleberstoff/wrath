@@ -29,8 +29,7 @@ use totem_adapter_sdk::schemas::CameraEventHistory;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
 use totem_adapter_sdk::totem_core::SchemaName;
 
@@ -42,7 +41,7 @@ use crate::pure_codec::{
 };
 use crate::schemas::{schema_name, unifi_schema_names, unifi_schemas_with_history};
 use crate::transport::{
-    HttpsUnifiTransport, UnifiCredential, UnifiTransport, UnifiTransportConfig, UnifiUpdateStream,
+    HttpsUnifiTransport, UnifiCredential, UnifiError, UnifiTransport, UnifiTransportConfig, UnifiUpdateStream,
 };
 
 /// Default strictly local/private CIDRs permitted for console communication.
@@ -74,7 +73,7 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default connect timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default bound on how long startup waits for the first Thing before reporting readiness.
+/// Default bound on how long startup waits for a valid primary console response.
 pub const DEFAULT_STARTUP_WAIT: Duration = Duration::from_secs(10);
 
 /// How many update messages may be buffered between the socket and the reducer.
@@ -117,6 +116,8 @@ pub struct UnifiAdapterConfig {
     pub site: String,
     /// `true` for a self-hosted Network application without the UniFi OS proxy prefix.
     pub legacy_network_api: bool,
+    /// Poll local UniFi OS integration v1 resources using an API key.
+    pub integration_api: bool,
     /// Whether the Network client table is polled.
     pub network_enabled: bool,
     /// Whether Protect bootstrap and updates are used.
@@ -133,7 +134,7 @@ pub struct UnifiAdapterConfig {
     pub request_timeout: Duration,
     /// Connect timeout.
     pub connect_timeout: Duration,
-    /// How long startup waits for the first Thing.
+    /// How long startup waits for a valid primary console response.
     pub startup_wait: Duration,
     /// Cap on one response body, in bytes.
     pub max_response_bytes: usize,
@@ -161,6 +162,7 @@ impl Default for UnifiAdapterConfig {
             console_port: crate::discovery::UNIFI_DEFAULT_HTTPS_PORT,
             site: DEFAULT_SITE.to_string(),
             legacy_network_api: false,
+            integration_api: false,
             network_enabled: true,
             protect_enabled: true,
             tracked_clients: Vec::new(),
@@ -367,12 +369,7 @@ impl UnifiAdapterConfig {
                 "unifi intervals and timeouts must be greater than zero".to_string(),
             ));
         }
-        if !self.allow_cleartext_loopback && self.pinned_ca_pem.is_none() {
-            tracing::debug!(
-                "unifi console certificate is not pinned; the egress policy is the only guard"
-            );
-        }
-        Ok(())
+        self.transport_config().validate().map_err(|err| SdkError::Protocol(err.to_string()))
     }
 
     /// Projects this configuration onto the pure policy, validating it on the way.
@@ -387,6 +384,7 @@ impl UnifiAdapterConfig {
                 duration_ms(self.leave_after),
             )
             .with_subscribe_items(self.subscribe_items.clone());
+        policy.integration_api = self.integration_api;
         for tracked in &self.tracked_clients {
             let mac = MacAddress::parse(&tracked.mac)
                 .map_err(|err| SdkError::Protocol(format!("unifi tracked client: {err}")))?;
@@ -437,35 +435,18 @@ enum StreamEvent {
     Closed,
 }
 
-/// Shared effect state: the pure reducer plus the transport it drives.
+/// Task-owned effect state: the pure reducer plus the transport it drives.
 struct UnifiShell {
     config: UnifiAdapterConfig,
-    reducer: Mutex<UnifiReducer>,
+    reducer: UnifiReducer,
     transport: Arc<dyn UnifiTransport>,
-    ready_tx: watch::Sender<bool>,
+    mounted: watch::Sender<bool>,
+    startup: Option<oneshot::Sender<SdkResult<()>>>,
 }
 
 impl UnifiShell {
-    fn new(
-        config: UnifiAdapterConfig,
-        policy: UnifiPolicy,
-        transport: Arc<dyn UnifiTransport>,
-        ready_tx: watch::Sender<bool>,
-    ) -> Self {
-        Self {
-            config,
-            reducer: Mutex::new(UnifiReducer::new(policy)),
-            transport,
-            ready_tx,
-        }
-    }
-
-    fn reduce(&self, input: UnifiInput) -> Vec<UnifiEffect> {
-        self.reducer.lock().reduce(input)
-    }
-
-    fn mark_ready(&self) {
-        let _ = self.ready_tx.send(true);
+    fn reduce(&mut self, input: UnifiInput) -> Vec<UnifiEffect> {
+        self.reducer.reduce(input)
     }
 }
 
@@ -524,25 +505,31 @@ fn spawn_stream_reader(
 /// mounted later in the same batch; applying mounts first means a fact is never published for a
 /// Thing that does not exist yet.
 ///
-/// No reducer lock is held across any of this. One failed mount is isolated: it is logged, the
+/// One failed mount is isolated: it is logged, the
 /// reducer is told to forget that path so it stops believing the Thing is mounted, and the
 /// rest of the batch still runs.
 async fn apply_effects(
-    shell: &UnifiShell,
+    shell: &mut UnifiShell,
     rt: &AdapterRuntime,
     effects: Vec<UnifiEffect>,
     outbound: &mut Option<mpsc::Sender<Vec<u8>>>,
     inbound: &mpsc::Sender<StreamEvent>,
-) -> SdkResult<()> {
-    let (mounts, rest): (Vec<UnifiEffect>, Vec<UnifiEffect>) = effects
-        .into_iter()
-        .partition(|effect| matches!(effect, UnifiEffect::MountThing { .. }));
-    for effect in mounts.into_iter().chain(rest) {
+) {
+    // Paginated scans may need many requests. Use a work stack instead of nesting futures.
+    let enqueue = |stack: &mut Vec<_>, mut batch: Vec<UnifiEffect>| {
+        batch.sort_by_key(|effect| !matches!(effect, UnifiEffect::MountThing { .. }));
+        stack.extend(batch.into_iter().rev());
+    };
+    let mut stack = Vec::new();
+    enqueue(&mut stack, effects);
+    while let Some(effect) = stack.pop() {
         match effect {
             UnifiEffect::MountThing { path, schemas } => {
                 let names: Vec<SchemaName> = schemas.into_iter().map(schema_name).collect();
                 match rt.mount_thing(&path, names, Vec::new()) {
-                    Ok(_) => shell.mark_ready(),
+                    Ok(_) => {
+                        let _ = shell.mounted.send(true);
+                    }
                     Err(err) => {
                         tracing::warn!(
                             path = %path,
@@ -561,7 +548,10 @@ async fn apply_effects(
                 ),
             },
             UnifiEffect::HttpGet { request } => {
-                let fetched = rt.track(shell.transport.fetch(&request).await);
+                let fetched = shell.transport.fetch(&request).await;
+                // When both applications are enabled only Network owns console health.
+                let primary = request.purpose == RequestPurpose::NetworkClients || !shell.config.network_enabled;
+                let fetched = if primary { rt.track(fetched) } else { fetched };
                 let input = match fetched {
                     Ok(body) => match request.purpose {
                         RequestPurpose::NetworkClients => UnifiInput::NetworkBody {
@@ -576,6 +566,14 @@ async fn apply_effects(
                         RequestPurpose::ProtectUpdates => continue,
                     },
                     Err(err) => {
+                        // Once startup times out, only runtime health owns failures.
+                        if primary && matches!(err, UnifiError::Tls | UnifiError::Unauthorized { .. })
+                            && shell.startup.take().is_some_and(|tx| {
+                                tx.send(Err(SdkError::Protocol(err.to_string()))).is_ok()
+                            })
+                        {
+                            return;
+                        }
                         tracing::warn!(
                             purpose = ?request.purpose,
                             kind = ?err.failure_kind(),
@@ -594,8 +592,13 @@ async fn apply_effects(
                     }
                 };
                 let next = shell.reduce(input);
-                // Boxed: this function calls itself, so the cycle needs one level of indirection.
-                Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                // Site lookup and intermediate pages do not establish readiness.
+                if shell.reducer.state().console_available() == Some(true) {
+                    if let Some(tx) = shell.startup.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                enqueue(&mut stack, next);
             }
             UnifiEffect::OpenUpdates { request } => {
                 // The socket handshake itself has no timeout of its own, so one is applied
@@ -615,30 +618,34 @@ async fn apply_effects(
                             at_ms: now_ms(),
                             open: true,
                         });
-                        Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                        enqueue(&mut stack, next);
                     }
                     Ok(Err(err)) => {
                         tracing::warn!(
                             kind = ?err.failure_kind(),
                             "unifi updates socket could not be opened"
                         );
-                        rt.not_connected(&err);
+                        if !shell.config.network_enabled {
+                            rt.not_connected(&err);
+                        }
                         *outbound = None;
                         let next = shell.reduce(UnifiInput::ProtectFailure {
                             at_ms: now_ms(),
                             kind: err.failure_kind(),
                         });
-                        Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                        enqueue(&mut stack, next);
                     }
                     Err(_) => {
                         tracing::warn!("unifi updates socket handshake timed out");
-                        rt.not_connected("the console did not answer in time");
+                        if !shell.config.network_enabled {
+                            rt.not_connected("the console did not answer in time");
+                        }
                         *outbound = None;
                         let next = shell.reduce(UnifiInput::ProtectFailure {
                             at_ms: now_ms(),
                             kind: FailureKind::Timeout,
                         });
-                        Box::pin(apply_effects(shell, rt, next, outbound, inbound)).await?;
+                        enqueue(&mut stack, next);
                     }
                 }
             }
@@ -651,11 +658,10 @@ async fn apply_effects(
             }
         }
     }
-    Ok(())
 }
 
 /// The single task owning the poll timer, the updates socket and the reducer.
-async fn run_io_loop(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()> {
+async fn run_io_loop(rt: AdapterRuntime, mut shell: UnifiShell) {
     let mut poll = tokio::time::interval(shell.config.poll_interval);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut shutdown = rt.shutdown();
@@ -672,9 +678,7 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()
             }
             _ = poll.tick() => {
                 let effects = shell.reduce(UnifiInput::PollTick { at_ms: now_ms() });
-                if let Err(err) = apply_effects(&shell, &rt, effects, &mut outbound, &inbound_tx).await {
-                    tracing::warn!(error = %err, "unifi poll step failed");
-                }
+                apply_effects(&mut shell, &rt, effects, &mut outbound, &inbound_tx).await;
             }
             event = inbound_rx.recv() => {
                 let input = match event {
@@ -691,46 +695,36 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()
                     }
                 };
                 let effects = shell.reduce(input);
-                if let Err(err) = apply_effects(&shell, &rt, effects, &mut outbound, &inbound_tx).await {
-                    tracing::warn!(error = %err, "unifi update step failed");
-                }
+                apply_effects(&mut shell, &rt, effects, &mut outbound, &inbound_tx).await;
             }
         }
     }
-    Ok(())
 }
 
-/// Startup: start the transport loop, then wait a bounded time for the first Thing.
-async fn run_init(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()> {
-    let loop_rt = rt.clone();
-    let loop_shell = Arc::clone(&shell);
-    tokio::spawn(async move {
-        let report_rt = loop_rt.clone();
-        if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
-            tracing::warn!(error = %err, "The connection to UniFi stopped with an error");
-            report_rt.not_connected(&err);
-        }
-    });
-
-    let mut ready = shell.ready_tx.subscribe();
+/// A configured presence Thing can mount before the console has answered.
+async fn run_init(rt: AdapterRuntime, mut shell: UnifiShell) -> SdkResult<()> {
+    let (tx, mut startup) = oneshot::channel();
+    shell.startup = Some(tx);
     let wait = shell.config.startup_wait;
     let mut shutdown = rt.shutdown();
-    tokio::select! {
-        _ = tokio::time::timeout(wait, async {
-            loop {
-                if *ready.borrow() {
-                    break;
-                }
-                if ready.changed().await.is_err() {
-                    break;
-                }
-            }
-        }) => {}
-        changed = shutdown.changed() => {
-            let _ = changed;
+    let task = tokio::spawn(run_io_loop(rt, shell));
+    let result = tokio::select! {
+        result = &mut startup => result.map_err(|err| SdkError::Disconnected(err.to_string()))?,
+        _ = tokio::time::sleep(wait) => {
+            // Honor an error already sent as the deadline fired. Later failures
+            // stay with the poll loop, which sees a closed receiver.
+            startup.close();
+            startup.try_recv().unwrap_or(Ok(()))
         }
+        _ = shutdown.changed() => {
+            task.abort();
+            return Ok(());
+        }
+    };
+    if result.is_err() {
+        task.abort();
     }
-    Ok(())
+    result
 }
 
 /// Configured UniFi OS Network & Protect local adapter wrapping a runnable [`AdapterApp`].
@@ -768,11 +762,13 @@ impl UnifiAdapter {
                 "unifi credential handle must be a secret:// reference of at most {MAX_SECRET_HANDLE_LEN} bytes"
             )));
         }
+        if config.integration_api && (config.legacy_network_api || credential.kind() != UnifiAuthKind::ApiKey) {
+            return Err(SdkError::Protocol("UniFi integration v1 needs a UniFi OS console and API key".into()));
+        }
         let policy = config.policy()?;
         let prefix = config.owned_prefix.trim_end_matches('/').to_string();
         let mount_glob = format!("{prefix}/**");
         let (ready_tx, ready_rx) = watch::channel(false);
-        let shell = Arc::new(UnifiShell::new(config.clone(), policy, transport, ready_tx));
 
         let mut builder = AdapterApp::builder(config.adapter_name.clone(), &prefix)?
             .egress_local_only(config.allowed_cidrs.clone())
@@ -787,7 +783,13 @@ impl UnifiAdapter {
 
         let app = builder
             .on_init(move |rt| {
-                let shell = Arc::clone(&shell);
+                let shell = UnifiShell {
+                    config: config.clone(),
+                    reducer: UnifiReducer::new(policy.clone()),
+                    transport: transport.clone(),
+                    mounted: ready_tx.clone(),
+                    startup: None,
+                };
                 async move { run_init(rt, shell).await }
             })
             .build()?;
@@ -845,7 +847,7 @@ mod tests {
     use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
 
     fn config() -> UnifiAdapterConfig {
-        UnifiAdapterConfig::new().with_console("192.168.1.1", 443)
+        UnifiAdapterConfig::new().with_console("127.0.0.1", 443).with_cleartext_loopback(true)
     }
 
     fn credential() -> UnifiCredential {
@@ -916,6 +918,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_configuration() {
+        let unpinned = UnifiAdapterConfig::new().with_console("192.168.1.1", 443);
+        assert!(unpinned.validate().unwrap_err().to_string().contains("certificate is not pinned"));
         assert!(UnifiAdapter::build(config().with_name("  "), credential()).is_err());
         assert!(UnifiAdapter::build(config().with_owned_prefix("unifi"), credential()).is_err());
         assert!(UnifiAdapter::build(config().with_console("8.8.8.8", 443), credential()).is_err());
@@ -987,6 +991,7 @@ mod tests {
     #[test]
     fn the_transport_config_carries_the_pin_and_the_server_name() {
         let transport = config()
+            .with_cleartext_loopback(false)
             .with_pinned_ca_pem(b"-----BEGIN CERTIFICATE-----".to_vec())
             .with_tls_server_name("unifi.local")
             .transport_config();

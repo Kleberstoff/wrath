@@ -53,7 +53,7 @@ pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_NAME_BYTES: usize = 64;
 
 /// Most attributes accepted on one element.
-pub const MAX_ATTRIBUTES: usize = 16;
+pub const MAX_ATTRIBUTES: usize = 64;
 
 /// Longest decoded attribute value accepted, in bytes.
 pub const MAX_ATTRIBUTE_VALUE_BYTES: usize = 8192;
@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_bytes_depth_nodes_and_text() {
+    fn caps_bytes_depth_nodes_attributes_and_text() {
         let huge = format!("<a>{}</a>", "x".repeat(MAX_DOCUMENT_BYTES));
         assert!(parse(huge.as_bytes()).is_err(), "document byte cap");
 
@@ -615,6 +615,10 @@ mod tests {
 
         let many = format!("<a>{}</a>", "<b/>".repeat(MAX_NODES + 1));
         assert!(parse(many.as_bytes()).is_err(), "node cap");
+
+        let attributes: String = (0..64).map(|i| format!(" a{i}='v'")).collect();
+        assert!(parse(format!("<a{attributes}/>").as_bytes()).is_ok());
+        assert!(parse(format!("<a{attributes} extra='v'/>").as_bytes()).is_err());
 
         let text = format!("<a>{}</a>", "x".repeat(MAX_TEXT_BYTES + 1));
         assert!(parse(text.as_bytes()).is_err(), "text cap");

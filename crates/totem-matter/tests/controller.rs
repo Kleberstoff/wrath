@@ -634,6 +634,51 @@ fn an_untrusted_attestation_chain_fails_closed_and_rolls_the_fail_safe_back() {
 }
 
 #[test]
+fn offline_rediscovery_needs_case_before_persisting_a_move() {
+    let mut world = World::new(43, true);
+    let node = commission(&mut world);
+    world.take_log();
+    let original = world.address.clone();
+    let moved = PeerAddress::new("[fe80::2%3]:5566").unwrap();
+    let candidate = ControllerInput::Rediscover { node, address: moved.clone() };
+    world.feed(candidate.clone());
+    assert_eq!(world.controller.live_address(node), Some(&original));
+
+    world.node.reboot();
+    world.now += 80_000;
+    let retry = world.controller.step(world.clock(), ControllerInput::Tick, &mut world.rng);
+    assert!(retry.iter().any(|o| matches!(o, ControllerOutput::Send { to, .. } if to == &original)));
+    // Discovery completes while CASE to the old address is still in flight.
+    let alternate = PeerAddress::new("[fe80::3%3]:5566").unwrap();
+    let probe = ControllerInput::Rediscover { node, address: alternate.clone() };
+    let attempt = world.controller.step(world.clock(), probe.clone(), &mut world.rng);
+    assert!(attempt.iter().any(|o| matches!(o, ControllerOutput::Send { to, .. } if to == &alternate)));
+    assert!(records(&attempt).is_empty());
+    assert_eq!(world.controller.record(node).unwrap().address, original);
+    let duplicate = world.controller.step(world.clock(), probe, &mut world.rng);
+    assert!(!duplicate.iter().any(|o| matches!(o, ControllerOutput::Send { .. })));
+
+    // No answer there either. The next candidate arrives during backoff.
+    world.now += 16_000;
+    world.controller.step(world.clock(), ControllerInput::Tick, &mut world.rng);
+    assert!(!world.controller.is_reachable(node));
+    let out = world.controller.step(world.clock(), candidate, &mut world.rng);
+    assert!(records(&out).is_empty());
+    assert_eq!(world.controller.live_address(node), Some(&moved));
+    assert_eq!(world.controller.record(node).unwrap().address, original);
+    let Some(ControllerOutput::Send { to, bytes }) = out.first() else {
+        panic!("expected immediate CASE");
+    };
+    assert_eq!(to, &moved);
+    world.address = moved.clone();
+    for bytes in world.node.receive(world.clock().monotonic, bytes, &mut world.rng) {
+        world.feed(ControllerInput::Datagram { from: moved.clone(), bytes });
+    }
+    assert!(world.controller.is_subscribed(node));
+    assert_eq!(records(&world.take_log()).last().unwrap().address, moved);
+}
+
+#[test]
 fn a_lapsed_subscription_reconnects_with_resumption_and_resubscribes() {
     let mut world = World::new(17, true);
     let node = commission(&mut world);

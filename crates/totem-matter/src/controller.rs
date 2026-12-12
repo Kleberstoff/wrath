@@ -333,6 +333,13 @@ pub enum ControllerInput {
     },
     /// Time passed (the shell's timer fired).
     Tick,
+    /// An untrusted operational DNS-SD candidate. Only CASE can confirm it.
+    Rediscover {
+        /// Commissioned node on this fabric.
+        node: NodeId,
+        /// New destination to try.
+        address: PeerAddress,
+    },
     /// Commission a device that is on the network and in commissioning mode.
     Commission {
         /// Correlates the reply.
@@ -1172,6 +1179,17 @@ impl MatterController {
         self.nodes.get(&node).and_then(|n| n.record.as_ref())
     }
 
+    /// Current destination, which may differ from the last authenticated record.
+    pub fn live_address(&self, node: NodeId) -> Option<&PeerAddress> {
+        self.nodes.get(&node).map(|n| &n.address)
+    }
+
+    /// Commissioned peers without a live session, in node order.
+    pub fn offline_nodes(&self) -> impl Iterator<Item = (NodeId, &PeerAddress)> + Clone {
+        self.nodes.values().filter(|n| n.record.is_some() && !n.reachable)
+            .map(|n| (n.id, &n.address))
+    }
+
     /// Updates a commissioned node's user-assigned friendly label and returns a
     /// [`PersistUpdate`] when the node exists.
     pub fn set_node_label(&mut self, node: NodeId, label: Option<String>) -> Option<PersistUpdate> {
@@ -1230,6 +1248,18 @@ impl MatterController {
             ControllerInput::Tick => {
                 for node in self.nodes.values_mut() {
                     on_tick(node, &mut cx);
+                }
+            }
+            ControllerInput::Rediscover { node, address } => {
+                if let Some(n) = self.nodes.get_mut(&node).filter(|n| {
+                    n.record.is_some() && !n.reachable && !n.removed
+                        // A probe can finish while CASE is retrying the stale peer.
+                        && matches!(n.channel, Channel::None | Channel::Case { .. })
+                        && n.address != address
+                }) {
+                    n.address = address;
+                    n.retry_at = None;
+                    start_case(n, &mut cx);
                 }
             }
             ControllerInput::Commission {

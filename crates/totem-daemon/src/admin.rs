@@ -1051,15 +1051,44 @@ impl AdminActor {
         step_snapshot(spec, step).inspect_err(|_| self.cancel_flow(flow_id))
     }
 
-    /// Saves, for every Bambu printer, the certificate it showed the first time the hub reached
-    /// it: kept from the current settings for the same printer at the same address, learned
-    /// with one connection otherwise. A printer the hub cannot reach is not added.
+    /// Keep an existing device pin, or learn it before saving settings and credentials.
     async fn pin_certificates(
         &self,
         id: &str,
         mut section: toml::Table,
         current: &DaemonConfig,
     ) -> AdminResult<toml::Table> {
+        let cidrs = |table: &toml::Table| -> Vec<String> {
+            table.get("allowed_cidrs").and_then(toml::Value::as_array)
+                .map(|list| list.iter().filter_map(|cidr| cidr.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        let mut stop = self.stop.clone();
+        if id == "unifi" {
+            let host = section.get("console_host").and_then(toml::Value::as_str)
+                .filter(|host| totem_adapter_unifi::is_permitted_console_host(host))
+                .ok_or_else(|| err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field", "Use the console's local IP address or .local name."))?;
+            let port = section.get("console_port").and_then(toml::Value::as_integer)
+                .and_then(|v| u16::try_from(v).ok()).ok_or_else(|| internal("missing console port"))?;
+            let saved = current.unifi.as_ref()
+                .filter(|old| old.console_host == host && old.console_port == port)
+                .and_then(|old| old.pinned_ca_pem.clone());
+            let pem = if let Some(saved) = saved {
+                saved
+            } else {
+                let allowed = cidrs(&section);
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return Err(internal("hub stopping")),
+                    result = self.certificates.learn_pem(host, port, &allowed) => result,
+                }.map_err(|_| err(
+                    StatusCode::UNPROCESSABLE_ENTITY, "device_unreachable",
+                    "The hub could not save the UniFi console's certificate. Check its local address and HTTPS port, then try again.",
+                ))?
+            };
+            section.insert("pinned_ca_pem".into(), toml::Value::String(pem));
+            return Ok(section);
+        }
         if id != "bambu" {
             return Ok(section);
         }
@@ -1075,7 +1104,6 @@ impl AdminActor {
         let Some(toml::Value::Array(printers)) = section.get_mut("printers") else {
             return Ok(section);
         };
-        let mut stop = self.stop.clone();
         for printer in printers.iter_mut() {
             let Some(table) = printer.as_table_mut() else {
                 continue;
@@ -1087,11 +1115,7 @@ impl AdminActor {
                 .and_then(toml::Value::as_integer)
                 .and_then(|port| u16::try_from(port).ok())
                 .unwrap_or(totem_adapter_bambu::DEFAULT_MQTT_TLS_PORT);
-            let cidrs: Vec<String> = table
-                .get("allowed_cidrs")
-                .and_then(toml::Value::as_array)
-                .map(|list| list.iter().filter_map(|cidr| cidr.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
+            let cidrs = cidrs(table);
             let pin = match crate::cert_pin::saved_pin(&saved, &host, &serial) {
                 Some(pin) => pin.to_string(),
                 None => tokio::select! {

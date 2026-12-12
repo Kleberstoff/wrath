@@ -214,10 +214,14 @@ pub fn camera_fields(object: &serde_json::Map<String, Value>) -> CameraFields {
         Some(connected) => Some(connected),
         // A numeric `state` of 1 is the value a connected camera reports; anything else is
         // treated as not connected. This mapping is inferred, not documented.
-        None => object
-            .get("state")
-            .and_then(Value::as_i64)
-            .map(|state| state == 1),
+        None => match object.get("state") {
+            Some(Value::String(state)) => match state.as_str() {
+                "CONNECTED" => Some(true),
+                "CONNECTING" | "DISCONNECTED" => Some(false),
+                _ => None,
+            },
+            state => state.and_then(Value::as_i64).map(|n| n == 1),
+        },
     };
     CameraFields {
         name: bounded_text(object.get("name"), MAX_NAME_LEN),
@@ -232,12 +236,16 @@ pub fn camera_fields(object: &serde_json::Map<String, Value>) -> CameraFields {
 
 /// Parses a bootstrap document.
 pub fn parse_bootstrap(bytes: &[u8]) -> Result<ProtectBootstrap, ProtectError> {
+    parse_snapshot(bytes, false)
+}
+
+pub(crate) fn parse_snapshot(bytes: &[u8], integration: bool) -> Result<ProtectBootstrap, ProtectError> {
     let value: Value = serde_json::from_slice(bytes).map_err(|_| ProtectError::InvalidJson)?;
-    let object = value.as_object().ok_or(ProtectError::NotAnObject)?;
-    let cameras = object
-        .get("cameras")
-        .and_then(Value::as_array)
-        .ok_or(ProtectError::MissingCameras)?;
+    let cameras = if integration {
+        value.as_array()
+    } else {
+        value.as_object().ok_or(ProtectError::NotAnObject)?.get("cameras").and_then(Value::as_array)
+    }.ok_or(ProtectError::MissingCameras)?;
     if cameras.len() > MAX_CAMERAS {
         return Err(ProtectError::TooManyCameras { limit: MAX_CAMERAS });
     }
@@ -253,13 +261,17 @@ pub fn parse_bootstrap(bytes: &[u8]) -> Result<ProtectBootstrap, ProtectError> {
         if !is_valid_id(id) {
             continue;
         }
-        parsed.push(ProtectCamera {
-            id: id.to_string(),
-            fields: camera_fields(camera),
-        });
+        let fields = camera_fields(camera);
+        let fields = if integration {
+            let Some(online) = fields.online else { continue };
+            CameraFields { name: fields.name, online: Some(online), ..Default::default() }
+        } else {
+            fields
+        };
+        parsed.push(ProtectCamera { id: id.to_string(), fields });
     }
 
-    let last_update_id = match object.get("lastUpdateId") {
+    let last_update_id = match value.get("lastUpdateId") {
         Some(Value::String(text)) if is_valid_id(text) => Some(text.clone()),
         _ => None,
     };

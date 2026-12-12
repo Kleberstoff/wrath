@@ -1,4 +1,4 @@
-//! One bounded, link-scoped DNS-SD browse per hostless owner request.
+//! Bounded, link-scoped DNS-SD for commissioning and operational recovery.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -16,7 +16,9 @@ use totem_adapter_discovery::mdns::{
 };
 use totem_adapter_discovery::{MDNS_MULTICAST_V4, MDNS_PORT};
 use totem_adapter_sdk::{SdkError, SdkResult};
-use totem_matter::discovery::{CommissionableTxt, CommissioningMode};
+use totem_matter::controller::PeerAddress;
+use totem_matter::discovery::{CommissionableTxt, CommissioningMode, OperationalInstance, OPERATIONAL_SERVICE};
+use totem_matter::ids::{CompressedFabricId, NodeId};
 use totem_matter::onboarding::OnboardingPayload;
 
 use super::{LocalPeerAddr, DEFAULT_MATTER_UDP_PORT};
@@ -36,13 +38,72 @@ pub(super) async fn browse(payload: &OnboardingPayload) -> SdkResult<Answers> {
         OnboardingPayload::Manual(m) => format!("_S{}", m.discriminator.get()),
     };
     let query = encode_mdns_ptr_query(&[SERVICE, &format!("{subtype}._sub.{SERVICE}")], true);
+    query_links(&query, &[]).await
+}
+
+#[derive(Default)]
+pub(super) struct Schedule {
+    pub next: Option<Instant>,
+    pub pending: Option<BTreeMap<NodeId, PeerAddress>>,
+    cursor: usize,
+}
+
+impl Schedule {
+    // The shell owns one probe at a time. Once a node leaves this batch it cannot
+    // rejoin it, even if a new session drops before the answer arrives.
+    pub fn update<'a>(
+        &mut self,
+        now: Instant,
+        offline: impl Iterator<Item = (NodeId, &'a PeerAddress)> + Clone,
+    ) -> Option<Vec<NodeId>> {
+        if let Some(batch) = &mut self.pending {
+            batch.retain(|id, addr| offline.clone().any(|(n, a)| n == *id && a == addr));
+        }
+        if offline.clone().next().is_none() {
+            self.next = None;
+            return None;
+        }
+        let later = now + Duration::from_secs(30);
+        if now < *self.next.get_or_insert(later) || self.pending.is_some() {
+            return None;
+        }
+        self.next = Some(later);
+        // Keep the SRV question packet below the IPv6 minimum MTU, rotating
+        // through larger fabrics rather than starving higher node ids.
+        let count = offline.clone().count();
+        let batch = self.pending.get_or_insert_default();
+        batch.extend(offline.cycle().skip(self.cursor % count).take(count.min(20))
+            .map(|(node, addr)| (node, addr.clone())));
+        self.cursor = (self.cursor + batch.len()) % count;
+        Some(batch.keys().copied().collect())
+    }
+}
+
+// Matter Core 1.4.1 §4.3.2.6: re-resolve known instances, never browse the fabric.
+pub(super) async fn resolve(fabric: CompressedFabricId, nodes: Vec<NodeId>) -> SdkResult<Vec<(NodeId, LocalPeerAddr)>> {
+    let instances: Vec<_> = nodes.into_iter().map(|node_id| OperationalInstance {
+        compressed_fabric_id: fabric, node_id,
+    }).collect();
+    let names: Vec<_> = instances.iter().map(|i| format!("{i}.{OPERATIONAL_SERVICE}.local")).collect();
+    let query = encode_mdns_query(&names.iter().map(String::as_str).collect::<Vec<_>>(), TYPE_SRV, true);
+    let mut candidates = Vec::new();
+    for (index, record) in query_links(&query, &instances).await? {
+        if let Ok(instance) = OperationalInstance::parse_fqdn(&record.instance_name.to_ascii_lowercase()) {
+            candidates.extend(peers(&record, index, None).map(|peer| (instance.node_id, peer)));
+        }
+    }
+    candidates.sort_by_key(|(_, peer)| priority(peer));
+    Ok(candidates)
+}
+
+async fn query_links(query: &[u8], instances: &[OperationalInstance]) -> SdkResult<Answers> {
     let mut seen = BTreeSet::new();
     let interfaces = if_addrs::get_if_addrs().map_err(failed)?;
     let probes = interfaces.iter().filter(|i| active(i))
         .filter_map(|i| Some((i.ip(), i.index?)))
         .filter(|(ip, index)| seen.insert((*index, ip.is_ipv6())))
         .take(32)
-        .map(|(ip, index)| probe(ip, index, &query));
+        .map(|(ip, index)| probe(ip, index, query, instances));
     combine(join_all(probes).await)
 }
 
@@ -70,7 +131,7 @@ fn combine(results: Vec<io::Result<Answers>>) -> SdkResult<Answers> {
     })
 }
 
-async fn probe(ip: IpAddr, index: u32, query: &[u8]) -> io::Result<Answers> {
+async fn probe(ip: IpAddr, index: u32, query: &[u8], instances: &[OperationalInstance]) -> io::Result<Answers> {
     // An ephemeral port requests unicast replies. Confirm multicast membership
     // and select the outbound interface explicitly, including on IPv4.
     let socket = PktInfoUdpSocket::new(if ip.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 })?;
@@ -97,7 +158,8 @@ async fn probe(ip: IpAddr, index: u32, query: &[u8]) -> io::Result<Answers> {
     let mut buf = vec![0; 4096];
     let start = Instant::now();
     let end = start + Duration::from_secs(4);
-    let mut until = start + Duration::from_millis(800);
+    let mut until = if instances.is_empty() { start + Duration::from_millis(800) } else { end };
+    let wanted = |r: &MdnsServiceRecord| matches_query(r, instances);
     for _ in 0..128 {
         if Instant::now() >= end {
             break;
@@ -117,7 +179,7 @@ async fn probe(ip: IpAddr, index: u32, query: &[u8]) -> io::Result<Answers> {
         if info.if_index != u64::from(index) || len > buf.len() || answers.ingest(&buf[..len]).is_err() {
             continue;
         }
-        for record in answers.services().into_iter().filter(is_matter) {
+        for record in answers.services().into_iter().filter(wanted) {
             let mut ask = |name: &str, types: [u16; 2]| {
                 if asked.len() < 32 && asked.insert(name.to_ascii_lowercase()) {
                     for kind in types {
@@ -125,7 +187,7 @@ async fn probe(ip: IpAddr, index: u32, query: &[u8]) -> io::Result<Answers> {
                     }
                 }
             };
-            if record.host.is_none() || record.txt.is_empty() {
+            if instances.is_empty() && (record.host.is_none() || record.txt.is_empty()) {
                 ask(&record.instance_name, [TYPE_SRV, TYPE_TXT]);
             }
             if let Some(host) = unresolved(&record, index) {
@@ -133,7 +195,7 @@ async fn probe(ip: IpAddr, index: u32, query: &[u8]) -> io::Result<Answers> {
             }
         }
     }
-    Ok(answers.services().into_iter().filter(is_matter).map(|r| (index, r)).collect())
+    Ok(answers.services().into_iter().filter(wanted).map(|r| (index, r)).collect())
 }
 
 fn peers(record: &MdnsServiceRecord, index: u32, port: Option<u16>) -> impl Iterator<Item = LocalPeerAddr> + '_ {
@@ -151,8 +213,13 @@ fn unresolved(record: &MdnsServiceRecord, index: u32) -> Option<&str> {
     record.host.as_deref().filter(|_| peers(record, index, None).next().is_none())
 }
 
-fn is_matter(r: &MdnsServiceRecord) -> bool {
-    r.service_type.eq_ignore_ascii_case(SERVICE) && r.ttl_secs != 0
+fn matches_query(r: &MdnsServiceRecord, instances: &[OperationalInstance]) -> bool {
+    if r.ttl_secs == 0 { return false; }
+    if instances.is_empty() { return r.service_type.eq_ignore_ascii_case(SERVICE); }
+    let name = r.instance_name.to_ascii_lowercase();
+    r.service_type.eq_ignore_ascii_case("_matter._tcp.local")
+        && name.ends_with(".local") && r.port.is_some_and(|p| p != 0)
+        && OperationalInstance::parse_fqdn(&name).is_ok_and(|i| instances.contains(&i))
 }
 
 pub(super) fn select(
@@ -192,18 +259,20 @@ pub(super) fn select(
         return Err(SdkError::handler("ambiguous_matter_device",
             "Multiple devices match. Use the QR code or pass --host <IP>"));
     }
-    peers.sort_by_key(|peer| {
-        let addr = peer.socket_addr();
-        let priority = match addr.ip() {
-            IpAddr::V6(ip) if ip.is_unique_local() => 0,
-            IpAddr::V4(ip) if ip.is_private() => 1,
-            _ => 2,
-        };
-        (priority, addr)
-    });
+    peers.sort_by_key(priority);
     peers.dedup();
     peers.truncate(8);
     Ok(peers)
+}
+
+fn priority(peer: &LocalPeerAddr) -> (u8, SocketAddr) {
+    let addr = peer.socket_addr();
+    let priority = match addr.ip() {
+        IpAddr::V6(ip) if ip.is_unique_local() => 0,
+        IpAddr::V4(ip) if ip.is_private() => 1,
+        _ => 2,
+    };
+    (priority, addr)
 }
 
 #[cfg(test)]
@@ -212,6 +281,55 @@ mod tests {
     use if_addrs::{IfAddr, IfOperStatus, Ifv6Addr, Interface};
     use totem_matter::ids::{ProductId, VendorId};
     use totem_matter::onboarding::{Discriminator, ManualPairingCode};
+
+    #[tokio::test(start_paused = true)]
+    async fn operational_batches_only_while_offline_and_discard_recovered_peers() {
+        let mut schedule = Schedule::default();
+        let now = Instant::now();
+        let node = NodeId::new(7).unwrap();
+        let old = PeerAddress::new("[fd00::1]:5540").unwrap();
+        let offline = || [(node, &old)].into_iter();
+        schedule.update(now, std::iter::empty());
+        assert_eq!(schedule.next, None);
+        schedule.update(now, offline());
+        assert_eq!(schedule.next, Some(now + Duration::from_secs(30)));
+        schedule.update(now + Duration::from_secs(29), offline());
+        assert!(schedule.pending.is_none());
+        let due = schedule.next.unwrap();
+        assert_eq!(schedule.update(due, offline()), Some(vec![node]));
+        assert_eq!(schedule.pending.as_ref().unwrap().get(&node), Some(&old));
+        assert_eq!(schedule.next, Some(due + Duration::from_secs(30)));
+        schedule.update(due, std::iter::empty());
+        schedule.update(due, offline());
+        assert!(schedule.pending.take().unwrap().is_empty());
+        assert_eq!(schedule.update(due + Duration::from_secs(30), offline()), Some(vec![node]));
+    }
+
+    #[test]
+    fn operational_srv_requires_requested_fabric_node_and_local_peer_on_receiving_link() {
+        let name = "ABCDEF0102030405-0000000000000007._matter._tcp.local";
+        let instance = OperationalInstance::parse_fqdn(name).unwrap();
+        let record = MdnsServiceRecord {
+            service_type: "_matter._tcp.local".into(), instance_name: name.to_lowercase(),
+            host: Some("lamp.local".into()), port: Some(5555), txt: BTreeMap::new(),
+            addresses: vec!["fe80::1".into(), "8.8.8.8".into(), "169.254.169.254".into()],
+            ttl_secs: 120,
+        };
+        let mut answers = MdnsAnswers::default();
+        answers.ingest(&totem_adapter_discovery::mdns::encode_mdns_response(&record)).unwrap();
+        let mut reply = answers.services().remove(0);
+        assert!(matches_query(&reply, &[instance]));
+        let scoped = peers(&reply, 3, None).collect::<Vec<_>>();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].socket_addr(), "[fe80::1%3]:5555".parse().unwrap());
+        for wrong in [name.replace("ABC", "DEF"), name.replace("07.", "08."), name.replace(".local", ".invalid")] {
+            reply.instance_name = wrong;
+            assert!(!matches_query(&reply, &[instance]));
+        }
+        reply.instance_name = name.into();
+        reply.port = Some(0);
+        assert!(!matches_query(&reply, &[instance]));
+    }
 
     #[test]
     fn filters_inactive_interfaces_and_only_fails_if_all_probes_fail() {

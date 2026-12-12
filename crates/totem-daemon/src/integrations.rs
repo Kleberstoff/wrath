@@ -625,6 +625,9 @@ pub fn plain_failure(raw: &str) -> String {
     let known = [
         // The hub had no sign-in it could use for the request: missing, expired, or refused
         // when it was renewed. Nothing was sent.
+        ("unifi console refused the credential", "The UniFi console refused the saved sign-in. Check its permissions and update the sign-in"),
+        ("unifi console certificate is not pinned", "The UniFi console needs a trusted certificate. Add it from the app or set pinned_ca_pem in [unifi]"),
+        ("unifi console certificate was rejected", "The UniFi console's certificate may have changed. Verify its address and certificate before adding it again or updating pinned_ca_pem"),
         ("auth_unavailable", AUTH_UNAVAILABLE_FAILURE),
         ("host credential unavailable", AUTH_UNAVAILABLE_FAILURE),
         // Something answered, but with an HTTP status this kind of device never gives.

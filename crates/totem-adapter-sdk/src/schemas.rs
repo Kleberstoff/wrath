@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use totem_core::{AdapterContext, CoreError, SafetyClass, Schema, SchemaName};
 
+pub use crate::names::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};
+
 /// Trait associating a strongly typed Rust payload struct with its versioned Totem [`Schema`].
 pub trait TypedSchema: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Returns the canonical versioned [`SchemaName`] (e.g. `switch@1`).

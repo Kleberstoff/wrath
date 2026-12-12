@@ -1721,43 +1721,7 @@ async fn native_matter_reports_connected_health_with_zero_nodes() {
 
 #[tokio::test]
 async fn controller_publishes_matter_controller_name_and_availability_lifecycle() {
-    use async_trait::async_trait;
     use totem_adapter_sdk::names;
-    use totem_adapter_sdk::totem_core::{AdapterContext, AdapterManifest, CoreError};
-
-    struct CleanStopAdapter {
-        inner: Arc<NativeMatterAdapter>,
-        stop_rx: tokio::sync::watch::Receiver<bool>,
-    }
-
-    #[async_trait]
-    impl Adapter for CleanStopAdapter {
-        fn manifest(&self) -> &AdapterManifest {
-            self.inner.manifest()
-        }
-
-        async fn run(
-            &self,
-            ctx: AdapterContext,
-            mut sup_shutdown: tokio::sync::watch::Receiver<bool>,
-        ) -> Result<(), CoreError> {
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            let mut local_stop = self.stop_rx.clone();
-            let bridge = tokio::spawn(async move {
-                tokio::select! {
-                    _ = local_stop.changed() => {
-                        let _ = tx.send(true);
-                    }
-                    _ = sup_shutdown.changed() => {
-                        let _ = tx.send(true);
-                    }
-                }
-            });
-            let res = self.inner.run(ctx, rx).await;
-            bridge.abort();
-            res
-        }
-    }
 
     let vault = Arc::new(VaultStore::in_memory());
     let config = NativeMatterConfig::new("/matter", PaaTrustStore::new())
@@ -1766,16 +1730,7 @@ async fn controller_publishes_matter_controller_name_and_availability_lifecycle(
 
     let harness = TestHarness::new();
     let adapter = Arc::new(NativeMatterAdapter::new(config, vault).unwrap());
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let wrapper = Arc::new(CleanStopAdapter {
-        inner: Arc::clone(&adapter),
-        stop_rx,
-    });
-    let _handle = harness
-        .mount_adapter(wrapper as Arc<dyn Adapter>)
-        .await
-        .unwrap();
-    adapter.wait_ready().await.unwrap();
+    let handle = harness.mount_app(adapter.app()).await.unwrap();
 
     let ctrl_path = "/matter/controller";
     let ctrl_tid = harness.bus().paths().resolve(&Path::new(ctrl_path).unwrap()).unwrap();
@@ -1788,7 +1743,10 @@ async fn controller_publishes_matter_controller_name_and_availability_lifecycle(
 
     // Clean stop must mark /matter/controller availability@1 as down.
     harness.drain_events();
-    let _ = stop_tx.send(true);
+    assert!(harness.supervisor().stop_adapter(&handle.principal));
+    assert!(!harness.bus().grants().has_any_grants(&handle.principal));
+    assert!(!harness.bus().grants().is_principal_registered(&handle.principal));
+    assert_eq!(retained(schemas::availability()), json!({ "status": "down" }));
     let avail_down = harness
         .next_fact_matching(ctrl_path, schemas::availability(), WAIT)
         .await
@@ -1798,9 +1756,10 @@ async fn controller_publishes_matter_controller_name_and_availability_lifecycle(
         json!({ "status": "down" }),
         "clean stop must mark /matter/controller down"
     );
-    assert_eq!(retained(schemas::availability()), json!({ "status": "down" }));
-
+    harness.mount_app(adapter.app()).await.unwrap();
+    assert_eq!(retained(schemas::availability()), json!({ "status": "up" }));
     harness.shutdown();
+    assert_eq!(retained(schemas::availability()), json!({ "status": "down" }));
 }
 
 #[tokio::test]

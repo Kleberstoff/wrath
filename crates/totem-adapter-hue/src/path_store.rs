@@ -103,10 +103,14 @@ impl PathStore {
         let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
 
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp_path)?;
             file.write_all(&serialized)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
@@ -179,6 +183,16 @@ mod tests {
         };
 
         store.save(&expected).expect("atomic save succeeds");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = store.file_path();
+            let mode = || file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(), 0o600);
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+            store.save(&expected).expect("atomic replacement succeeds");
+            assert_eq!(mode(), 0o600);
+        }
         let loaded = store.load().expect("reload succeeds");
         assert_eq!(loaded, expected);
 

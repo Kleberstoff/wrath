@@ -308,6 +308,23 @@ async fn add_node<W: Write>(
     print(out, &body)
 }
 
+fn node_state(node: &Value) -> &'static str {
+    let reachable = node
+        .get("reachable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let subscribed = node
+        .get("subscribed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match (reachable, subscribed) {
+        (true, true) => "Online (subscribed)",
+        (true, false) => "Online",
+        (false, _) if node.get("no_route_to").is_some_and(Value::is_string) => "Offline (no route)",
+        (false, _) => "Offline",
+    }
+}
+
 async fn list_nodes<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let reply = send_matter_request(hub, SCHEMA_NODES, json!({}), 15_000).await?;
 
@@ -367,19 +384,7 @@ async fn list_nodes<W: Write>(hub: &Hub, out: &mut W) -> Done {
             .get("endpoints")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let reachable = node
-            .get("reachable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let subscribed = node
-            .get("subscribed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let state = match (reachable, subscribed) {
-            (true, true) => "Online (subscribed)",
-            (true, false) => "Online",
-            (false, _) => "Offline",
-        };
+        let state = node_state(node);
         rows.push([
             node_id,
             product,
@@ -474,19 +479,7 @@ pub fn format_node_inspect(node: &Value) -> String {
         .map(sanitize_terminal)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "-".to_string());
-    let reachable = node
-        .get("reachable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let subscribed = node
-        .get("subscribed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let state = match (reachable, subscribed) {
-        (true, true) => "Online (subscribed)",
-        (true, false) => "Online",
-        (false, _) => "Offline",
-    };
+    let state = node_state(node);
 
     let product_line = match product_name {
         Some(name) if product_id != 0 => format!("{name} (0x{product_id:04X})"),
@@ -1046,7 +1039,7 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let sample = json!({
+        let mut sample = json!({
             "node_id": 42,
             "address": "192.168.1.40:5540",
             "vendor_id": 0xFFF1,
@@ -1093,6 +1086,9 @@ mod tests {
         assert!(rendered.contains("Desk Lamp"), "{rendered}");
         assert!(rendered.contains("192.168.1.40:5540"), "{rendered}");
         assert!(rendered.contains("Online (subscribed)"), "{rendered}");
+        sample["reachable"] = json!(false);
+        sample["no_route_to"] = json!("192.168.1.40/32");
+        assert!(format_node_inspect(&sample).contains("Offline (no route)"));
         assert!(rendered.contains("/matter/node-42/ep-1"), "{rendered}");
         assert!(rendered.contains("color@1"), "{rendered}");
         assert!(rendered.contains("Totem"), "{rendered}");
