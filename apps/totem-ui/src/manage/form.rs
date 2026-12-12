@@ -481,10 +481,18 @@ impl Form {
         let Some(only) = &field.spec.only_when else {
             return true;
         };
-        let chosen = self.fields.iter().find(|f| f.spec.key == only.field).and_then(|select| {
-            select.choice.clone().or_else(|| select.spec.options.first().map(|o| o.value.clone()))
-        });
-        chosen.as_deref() == Some(only.value.as_str())
+        // A hidden select is omitted on submit. Use its default, not a choice made
+        // for the previous type (for example MQTT before changing to an inverter).
+        fn choice<'a>(fields: &'a [FormField], key: &str) -> Option<&'a str> {
+            let index = fields.iter().position(|f| f.spec.key == key)?;
+            let select = &fields[index];
+            let shown = select.spec.only_when.as_ref().is_none_or(|parent| {
+                choice(&fields[..index], &parent.field) == Some(parent.value.as_str())
+            });
+            select.choice.as_deref().filter(|_| shown)
+                .or_else(|| select.spec.options.first().map(|o| o.value.as_str()))
+        }
+        choice(&self.fields, &only.field) == Some(only.value.as_str())
     }
 
     /// Puts the hub's message under the field it names (`host`, or `devices.1.host` inside a
@@ -959,6 +967,21 @@ mod tests {
         assert_eq!(change.values().unwrap()["devices"][1]["id"], json!("porch-light"), "and its id");
         change.fields[0].items[1].fields[3].clear_saved = true;
         assert_eq!(change.clear_secrets(), ["devices.porch-light.password"]);
+    }
+
+    #[test]
+    fn switching_from_an_mqtt_meter_to_an_inverter_restores_address_and_port() {
+        let solar = crate::manage::samples::catalog().into_iter().find(|e| e.id == "solar").unwrap();
+        let meter = json!({"name":"Unit","dialect":"dsmr","transport":"mqtt","topic":"meter/Raw"});
+        let mut item = Form::for_add(&solar.fields[0].fields, meter.as_object().unwrap());
+        assert_eq!(item.values().unwrap(), *meter.as_object().unwrap());
+        item.field_mut("dialect").unwrap().choice = Some("sunspec".into());
+        item.field_mut("host").unwrap().text = TextEdit::new("192.0.2.60");
+        item.field_mut("port").unwrap().text = TextEdit::new("1502");
+        let values = item.values().unwrap();
+        assert_eq!(values["host"], "192.0.2.60");
+        assert_eq!(values["port"].as_f64(), Some(1502.0));
+        assert!(!values.contains_key("topic"));
     }
 
     #[test]

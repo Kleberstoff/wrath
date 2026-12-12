@@ -770,7 +770,6 @@ const FRIGATE_ITEMS: &[FieldSpec] = &[
 
 const SOLAR_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
-    host("Address", "The device's address, for example 192.168.1.70."),
     select(
         "dialect",
         "Type",
@@ -781,6 +780,19 @@ const SOLAR_ITEMS: &[FieldSpec] = &[
             ("dsmr", "Smart meter reader"),
         ],
     ),
+    FieldSpec {
+        required: false,
+        ..select("transport", "Connection", "Choose how the reader sends meter readings.",
+            &[("tcp", "Direct connection"), ("mqtt", "MQTT broker")])
+            .only_when("dialect", "dsmr")
+    },
+    host("Address", "The device's address, for example 192.168.1.70.").only_when("transport", "tcp"),
+    FieldSpec::base("port", "Port", FieldKind::Number, "Leave blank for the device type's usual port.")
+        .number(None, 1.0, 65535.0)
+        .only_when("transport", "tcp"),
+    text("topic", "MQTT topic", "Enter the exact topic for raw telegrams on the hub's MQTT broker.")
+        .required()
+        .only_when("transport", "mqtt"),
     secret(
         "token",
         "Access token",
@@ -2520,7 +2532,6 @@ fn device_entry(
     ctx: &SectionContext<'_>,
 ) -> Option<toml::Table> {
     let name = device.get("name")?.as_str()?;
-    let host = device.get("host")?.as_str()?;
     let get = |key: &str| device.get(key).and_then(Value::as_str).map(str::to_string);
     let secret = |field: &str| handles.get(&format!("devices.{name}.{field}")).cloned();
     let mut entry = toml::Table::new();
@@ -2530,6 +2541,13 @@ fn device_entry(
     let text = |value: String| toml::Value::String(value);
     put("name", text(device_adapter_name(id, name)));
     put("owned_prefix", text(format!("/{id}/{name}")));
+    if id == "solar" && get("transport").as_deref() == Some("mqtt") {
+        put("dialect", text(get("dialect")?));
+        put("transport", text("mqtt".into()));
+        put("topic", text(get("topic")?));
+        return Some(entry);
+    }
+    let host = device.get("host")?.as_str()?;
     put("allowed_cidrs", strings(pinned_cidrs(host, ctx.local_cidrs)));
     let base = |scheme: &str| format!("{scheme}://{}", url_host(host));
     match id {
@@ -2601,6 +2619,9 @@ fn device_entry(
         }
         "solar" => {
             put("host", text(host.to_string()));
+            if let Some(port) = item_port(device) {
+                put("port", toml::Value::Integer(port as i64));
+            }
             let dialect = get("dialect")?;
             put("scheme", text(if dialect == "envoy" { "https" } else { "http" }.to_string()));
             put("dialect", text(dialect));
@@ -3165,7 +3186,19 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let section = config.solar.as_ref()?;
             for device in &section.devices {
                 let name = device_slug(id, &device.name).to_string();
-                items.push(serde_json::json!({"name": name, "host": device.host, "dialect": device.dialect}));
+                let mut item = serde_json::json!({"name": name, "dialect": device.dialect});
+                if device.dialect == "dsmr" {
+                    item["transport"] = Value::from(device.transport.clone());
+                }
+                if device.transport == "mqtt" {
+                    item["topic"] = Value::from(device.topic.clone());
+                } else {
+                    item["host"] = Value::from(device.host.clone());
+                    if device.port != 0 {
+                        item["port"] = Value::from(device.port);
+                    }
+                }
+                items.push(item);
                 secrets.push((format!("devices.{name}.token"), device.secret_handle.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
@@ -3845,6 +3878,29 @@ mod tests {
         assert_eq!(code.unwrap_err().field, "setup_code");
     }
 
+    #[test]
+    fn solar_meter_transports_round_trip_and_reject_non_concrete_topics() {
+        let checked = check("solar", json!({"devices": [
+            {"name": "Bridge", "host": "192.168.1.70", "dialect": "dsmr", "port": 2323},
+            {"name": "Meter", "dialect": "dsmr", "transport": "mqtt", "topic": "han/Raw"}
+        ]})).unwrap();
+        let section = build_section("solar", &checked, &BTreeMap::new(), true, &ctx(false)).unwrap();
+        let file = render_managed_file("solar", section, &BTreeMap::new());
+        let raw = format!("{}{}", base("/tmp/catalog-test", false), file);
+        assert!(crate::config::DaemonConfig::from_toml_str(&raw).is_err());
+        let raw = format!("{raw}\n[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\n");
+        let config = crate::config::DaemonConfig::from_toml_str(&raw).unwrap();
+        assert_eq!(values_from_config("solar", &config).unwrap().values["devices"], json!([
+            {"name": "bridge", "host": "192.168.1.70", "dialect": "dsmr", "port": 2323, "transport": "tcp"},
+            {"name": "meter", "dialect": "dsmr", "transport": "mqtt", "topic": "han/Raw"}
+        ]));
+        for bad in ["", "han/#", "+/Raw", "$share/g/han/Raw"] {
+            assert!(crate::config::DaemonConfig::from_toml_str(&raw.replace("han/Raw", bad)).is_err());
+        }
+        assert!(crate::config::DaemonConfig::from_toml_str(&raw.replace("127.0.0.1", "8.8.8.8")).is_err());
+        assert!(crate::config::DaemonConfig::from_toml_str(&raw.replace("dsmr", "sunspec")).is_err());
+    }
+
     /// Every list item with a type (a select) of every integration: each field that belongs to
     /// one type says so, and an item of each type is taken with only its own type's fields,
     /// while a field of another type is refused by name.
@@ -3863,11 +3919,17 @@ mod tests {
                         assert!(field.only_when.is_some(), "{id}: {} says it is only for one type but does not say which", field.key);
                     }
                     if let Some((on, option)) = field.only_when {
-                        assert_eq!(on, select.key, "{id}: {} belongs to a type of another field", field.key);
+                        let select = group.items.iter().take_while(|f| f.key != field.key)
+                            .find(|f| f.key == on && f.kind == FieldKind::Select)
+                            .unwrap_or_else(|| panic!("{id}: {} must follow its controlling select", field.key));
                         assert!(select.options.iter().any(|(value, _)| *value == option), "{id}: {} names no type", field.key);
                     }
                 }
                 for (option, label) in select.options {
+                    let belongs = |field: &FieldSpec| field.only_when.is_none_or(|(key, only)| {
+                        let parent = group.items.iter().find(|f| f.key == key).unwrap();
+                        only == if key == select.key { *option } else { parent.options[0].0 }
+                    });
                     // The fewest values an item of this type takes: its required fields.
                     let mut item = serde_json::Map::new();
                     for field in group.items {
@@ -3883,7 +3945,7 @@ mod tests {
                             (_, FieldKind::Toggle) => json!(false),
                             _ => continue,
                         };
-                        if field.required && field.only_when.is_none_or(|(_, only)| only == *option) {
+                        if field.required && belongs(field) {
                             item.insert(field.key.to_string(), value);
                             // A secret sealed with a user name is given with it.
                             if let Seal::WithUser(user) = field.seal {
@@ -3893,7 +3955,7 @@ mod tests {
                     }
                     let taken = check(id, json!({ group.key: [Value::Object(item.clone())] }));
                     assert!(taken.is_ok(), "{id}: a {label} with only its required fields was refused: {:?}", taken.err().map(|e| e.message));
-                    for other in group.items.iter().filter(|field| field.only_when.is_some_and(|(_, only)| only != *option)) {
+                    for other in group.items.iter().filter(|field| !belongs(field)) {
                         let mut wrong = item.clone();
                         wrong.insert(other.key.to_string(), json!("x1"));
                         let refused = check(id, json!({ group.key: [Value::Object(wrong)] }))
