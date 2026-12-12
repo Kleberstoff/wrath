@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use totem_adapter_media::schema::{sanitize_text, MediaCommand, PlaybackState};
 use totem_adapter_sdk::pure::{AlgebraError, PureReducer, SchemaTag, ThingDelta, ThingKey};
+use totem_adapter_sdk::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};
 
 use super::endpoint;
 use super::gena::LastChange;
@@ -498,7 +499,7 @@ pub struct SonosState {
     pub speakers: BTreeMap<String, SpeakerState>,
     /// Zone groups by coordinator identifier.
     pub groups: BTreeMap<String, ZoneGroup>,
-    /// The last payload published per thing key, so an unchanged state publishes nothing.
+    /// Last primary payload per thing key, with names cached separately under `<key>/name`.
     pub emitted: BTreeMap<String, Value>,
     /// GENA subscriptions the host reports as live.
     pub subscriptions: usize,
@@ -1149,13 +1150,14 @@ pub fn speaker_schemas() -> Vec<SchemaTag> {
         tag(MEDIA_PLAYER_SCHEMA_TAG),
         tag(ANNOUNCE_SCHEMA_TAG),
         tag(CONTROL_SCHEMA_TAG),
+        tag(NAME_SCHEMA),
     ]
 }
 
 /// The schemas a zone-group thing advertises.
 #[must_use]
 pub fn group_schemas() -> Vec<SchemaTag> {
-    vec![tag(GROUP_SCHEMA_TAG)]
+    vec![tag(GROUP_SCHEMA_TAG), tag(NAME_SCHEMA)]
 }
 
 /// The schemas this adapter's status thing advertises.
@@ -1294,15 +1296,20 @@ impl PureReducer for SonosCodec {
         }
 
         let mut deltas: Vec<ThingDelta> = Vec::new();
+        let emitted = &mut next.emitted;
 
         for id in &touched {
             let Ok(key) = speaker_key(id) else {
                 continue;
             };
-            let Some(payload) = next.speakers.get(id).map(speaker_payload) else {
+            let Some(speaker) = next.speakers.get(id) else {
                 continue;
             };
-            push_upsert(&mut next, &mut deltas, key, speaker_schemas(), payload);
+            let payload = speaker_payload(speaker);
+            push_upsert(emitted, &mut deltas, &key, speaker_schemas(), payload);
+            if let Some(room) = speaker.room.as_deref() {
+                push_name(emitted, &mut deltas, key, room, "");
+            }
         }
 
         deltas.extend(emits);
@@ -1311,25 +1318,47 @@ impl PureReducer for SonosCodec {
             let Ok(key) = group_key(coordinator) else {
                 continue;
             };
-            let Some(payload) = next.groups.get(coordinator).map(group_payload) else {
+            let Some(group) = next.groups.get(coordinator) else {
                 continue;
             };
-            push_upsert(&mut next, &mut deltas, key, group_schemas(), payload);
+            push_upsert(
+                emitted,
+                &mut deltas,
+                &key,
+                group_schemas(),
+                group_payload(group),
+            );
+            let mut rooms = Vec::new();
+            for member in &group.members {
+                let Some(room) = member
+                    .zone_name
+                    .as_deref()
+                    .or_else(|| next.speakers.get(&member.uuid)?.room.as_deref())
+                else {
+                    continue;
+                };
+                let room = room.trim();
+                if !room.is_empty() && !rooms.contains(&room) {
+                    rooms.push(room);
+                }
+            }
+            push_name(emitted, &mut deltas, key, &rooms.join(", "), " (group)");
         }
 
         for coordinator in &group_removals {
             let Ok(key) = group_key(coordinator) else {
                 continue;
             };
-            next.emitted.remove(key.as_str());
+            emitted.remove(key.as_str());
+            emitted.remove(&format!("{}/name", key.as_str()));
             deltas.push(ThingDelta::Remove { key });
         }
 
         let status = status_payload(&next);
         push_upsert(
-            &mut next,
+            &mut next.emitted,
             &mut deltas,
-            status_key(),
+            &status_key(),
             status_schemas(),
             status,
         );
@@ -1406,7 +1435,7 @@ fn apply_topology(
                 entry.group_id = Some(group.id.clone());
                 entry.coordinator = Some(group.coordinator.clone());
                 entry.is_coordinator = member.is_coordinator;
-                if entry.room.is_none() {
+                if member.zone_name.is_some() {
                     entry.room = member.zone_name.clone();
                 }
             }
@@ -1445,22 +1474,46 @@ fn ensure_speaker<'a>(state: &'a mut SonosState, id: &str) -> Option<&'a mut Spe
     state.speakers.get_mut(id)
 }
 
-/// Pushes an upsert only when the payload differs from what was last published.
-fn push_upsert(
-    state: &mut SonosState,
+/// A rename can leave the primary fact unchanged. Keep the suffix even for long room names.
+fn push_name(
+    emitted: &mut BTreeMap<String, Value>,
     deltas: &mut Vec<ThingDelta>,
     key: ThingKey,
+    rooms: &str,
+    suffix: &str,
+) {
+    let rooms = rooms.trim();
+    if rooms.is_empty() {
+        return;
+    }
+    let end = rooms.floor_char_boundary(MAX_NAME_LEN - suffix.len());
+    let payload = name_payload(&format!("{}{suffix}", rooms[..end].trim_end()));
+    let cache_key = format!("{}/name", key.as_str());
+    if emitted.get(&cache_key) == Some(&payload) {
+        return;
+    }
+    emitted.insert(cache_key, payload.clone());
+    deltas.push(ThingDelta::Emit {
+        key,
+        schema: tag(NAME_SCHEMA),
+        payload,
+    });
+}
+
+/// Pushes an upsert only when the payload differs from what was last published.
+fn push_upsert(
+    emitted: &mut BTreeMap<String, Value>,
+    deltas: &mut Vec<ThingDelta>,
+    key: &ThingKey,
     schemas: Vec<SchemaTag>,
     payload: Value,
 ) {
-    if state.emitted.get(key.as_str()) == Some(&payload) {
+    if emitted.get(key.as_str()) == Some(&payload) {
         return;
     }
-    state
-        .emitted
-        .insert(key.as_str().to_owned(), payload.clone());
+    emitted.insert(key.as_str().to_owned(), payload.clone());
     deltas.push(ThingDelta::Upsert {
-        key,
+        key: key.clone(),
         schemas,
         state: payload,
     });
@@ -1726,6 +1779,27 @@ mod tests {
             .iter()
             .any(|delta| delta.key().as_str() == "groups/RINCON_A"));
 
+        let mut group = state.groups["RINCON_A"].clone();
+        group.members[0].zone_name = Some("Office".into());
+        group.members[1].zone_name = None;
+        let renamed = SonosInput::Topology {
+            groups: vec![group],
+        };
+        let (state, deltas) = codec.step(&state, renamed.clone());
+        assert_eq!(state.speakers["RINCON_A"].room.as_deref(), Some("Office"));
+        assert_eq!(state.speakers["RINCON_B"].room.as_deref(), Some("Study"));
+        assert_eq!(deltas.len(), 2);
+        for (path, name) in [
+            ("speakers/RINCON_A", "Office"),
+            ("groups/RINCON_A", "Office, Study (group)"),
+        ] {
+            assert!(deltas.iter().any(|delta| matches!(delta,
+                ThingDelta::Emit { key, schema, payload } if key.as_str() == path
+                    && schema.as_str() == "name@1" && payload["name"] == name
+            )));
+        }
+        assert!(codec.step(&state, renamed.clone()).1.is_empty());
+
         // The group disappears: the group thing is removed and members are cleared.
         let (next, deltas) = codec.step(&state, SonosInput::Topology { groups: Vec::new() });
         assert!(next.groups.is_empty());
@@ -1734,6 +1808,11 @@ mod tests {
         ));
         assert!(next.speakers["RINCON_A"].coordinator.is_none());
         assert!(!next.speakers["RINCON_A"].is_coordinator);
+        let (_, restored) = codec.step(&next, renamed);
+        assert!(restored.iter().any(|delta| matches!(delta,
+            ThingDelta::Emit { key, schema, .. } if key.as_str() == "groups/RINCON_A"
+                && schema.as_str() == "name@1"
+        )));
     }
 
     #[test]

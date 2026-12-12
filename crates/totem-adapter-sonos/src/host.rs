@@ -72,6 +72,7 @@ use totem_adapter_sdk::app::{
 };
 use totem_adapter_sdk::error::{SdkError, SdkResult};
 use totem_adapter_sdk::http::EgressPolicy;
+use totem_adapter_sdk::names;
 use totem_adapter_sdk::pure::{AlgebraError, PureReducer, SchemaTag, ThingDelta, ThingKey};
 use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, Event, Origin, SafetyClass, Schema,
@@ -200,6 +201,7 @@ pub fn sonos_schemas() -> SdkResult<Vec<Schema>> {
         group_schema()?,
         control_schema()?,
         status_schema()?,
+        names::name_schema(),
     ])
 }
 
@@ -607,7 +609,8 @@ pub fn build_sonos_adapter(config: SonosConfig) -> SdkResult<SonosAdapter> {
         announce_schema_name()?,
         control_schema_name()?,
     ];
-    let emitted = accepted.clone();
+    let mut emitted = accepted.clone();
+    emitted.push(names::name());
 
     let endpoints: BTreeMap<String, SpeakerEndpoint> = config
         .speakers
@@ -649,6 +652,7 @@ pub fn build_sonos_adapter(config: SonosConfig) -> SdkResult<SonosAdapter> {
         announce_schema_name()?,
         group_schema_name()?,
         status_schema_name()?,
+        names::name(),
     ] {
         builder = builder.emit_schema(name);
     }
@@ -1530,7 +1534,9 @@ mod tests {
         assert!(status.retained);
         assert_eq!(status.safety, SafetyClass::Standard);
 
-        assert_eq!(sonos_schemas().expect("descriptors").len(), 5);
+        let descriptors = sonos_schemas().expect("descriptors");
+        assert_eq!(descriptors.len(), 6);
+        assert!(descriptors.contains(&names::name_schema()));
     }
 
     #[test]

@@ -32,6 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use serde_json::Value;
+use totem_adapter_sdk::names;
 use totem_adapter_sdk::testing::TestHarness;
 use totem_adapter_sdk::totem_core::{
     Adapter, BusAction, Event, PrincipalId, SchemaName, SchemaPattern,
@@ -456,6 +457,20 @@ async fn a_startup_poll_becomes_player_group_and_status_facts() {
         .await
         .expect("the grouped speaker publishes too");
     assert_eq!(other.payload["state"], "idle");
+
+    for (thing, name) in [
+        (&player, "Kitchen"),
+        (&other, "Study"),
+        (&group, "Kitchen, Study (group)"),
+    ] {
+        let fact = harness
+            .bus()
+            .retained_event(thing.thing_id, &names::name())
+            .expect("a retained name on the same thing");
+        assert_eq!(fact.path, thing.path);
+        assert_eq!(fact.payload, names::name_payload(name));
+        assert!(fact.provenance.tainted_by_external);
+    }
 }
 
 #[tokio::test]
