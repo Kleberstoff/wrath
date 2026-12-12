@@ -347,6 +347,7 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
     // Pairings with Apple Home accessories this hub controls.
     for name in [
         crate::runtime::HELPERS_STATE_FILE,
+        crate::runtime::ENERGY_STATE_FILE,
         HOMEKIT_CONTROLLER_PAIRINGS_FILE,
     ] {
         let file = data_dir.join(name);

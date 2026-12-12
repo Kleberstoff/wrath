@@ -42,6 +42,7 @@ pub fn descriptor(name: &str) -> Option<Schema> {
         "co" => sdk::co_schema(),
         "power" => sdk::power_schema(),
         "energy" => sdk::energy_schema(),
+        "energy_price" => sdk::energy_price_schema(),
         "battery" => sdk::battery_schema(),
         "number" => totem_adapter_esphome::schemas::number_schema(),
         "select" => totem_adapter_esphome::schemas::select_schema(),
