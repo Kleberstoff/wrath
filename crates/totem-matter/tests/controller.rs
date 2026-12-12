@@ -646,7 +646,19 @@ fn offline_rediscovery_needs_case_before_persisting_a_move() {
 
     world.node.reboot();
     world.now += 80_000;
-    world.controller.step(world.clock(), ControllerInput::Tick, &mut world.rng);
+    let retry = world.controller.step(world.clock(), ControllerInput::Tick, &mut world.rng);
+    assert!(retry.iter().any(|o| matches!(o, ControllerOutput::Send { to, .. } if to == &original)));
+    // Discovery completes while CASE to the old address is still in flight.
+    let alternate = PeerAddress::new("[fe80::3%3]:5566").unwrap();
+    let probe = ControllerInput::Rediscover { node, address: alternate.clone() };
+    let attempt = world.controller.step(world.clock(), probe.clone(), &mut world.rng);
+    assert!(attempt.iter().any(|o| matches!(o, ControllerOutput::Send { to, .. } if to == &alternate)));
+    assert!(records(&attempt).is_empty());
+    assert_eq!(world.controller.record(node).unwrap().address, original);
+    let duplicate = world.controller.step(world.clock(), probe, &mut world.rng);
+    assert!(!duplicate.iter().any(|o| matches!(o, ControllerOutput::Send { .. })));
+
+    // No answer there either. The next candidate arrives during backoff.
     world.now += 16_000;
     world.controller.step(world.clock(), ControllerInput::Tick, &mut world.rng);
     assert!(!world.controller.is_reachable(node));

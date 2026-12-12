@@ -1253,7 +1253,9 @@ impl MatterController {
             ControllerInput::Rediscover { node, address } => {
                 if let Some(n) = self.nodes.get_mut(&node).filter(|n| {
                     n.record.is_some() && !n.reachable && !n.removed
-                        && matches!(n.channel, Channel::None) && n.address != address
+                        // A probe can finish while CASE is retrying the stale peer.
+                        && matches!(n.channel, Channel::None | Channel::Case { .. })
+                        && n.address != address
                 }) {
                     n.address = address;
                     n.retry_at = None;
