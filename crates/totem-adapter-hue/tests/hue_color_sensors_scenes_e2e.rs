@@ -133,6 +133,11 @@ fn fixtures() -> BTreeMap<String, Value> {
         ]),
     );
     map.insert(
+        "grouped_light".to_string(),
+        json!([{ "id": GROUPED_LIVING, "type": "grouped_light",
+                 "on": { "on": false }, "dimming": { "brightness": 25.0 } }]),
+    );
+    map.insert(
         "light".to_string(),
         json!([
             { "id": LIGHT_COLOR, "type": "light", "owner": owner(DEV_LAMP),
@@ -338,6 +343,14 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
     }
 
     // Initial readings, on the standard schemas.
+    assert_eq!(
+        fact(&harness, ROOM, schemas::switch()).await,
+        json!({ "on": false })
+    );
+    assert_eq!(
+        fact(&harness, ROOM, schemas::brightness()).await,
+        json!({ "level": 0.25 })
+    );
     assert_eq!(
         fact(&harness, HALL, schemas::motion()).await,
         json!({ "detected": true })
