@@ -269,6 +269,10 @@ impl TariffSchedule {
         let Some(local) = self.try_local_datetime(ts) else {
             return &self.default_tier;
         };
+        self.tier_at_local(local)
+    }
+
+    pub(crate) fn tier_at_local(&self, local: NaiveDateTime) -> &TariffTier {
         for rule in &self.rules {
             if rule.contains(local) {
                 return &rule.tier;

@@ -9,11 +9,16 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use totem_adapter_flow::{offset_changes, HomeZone};
+use totem_adapter_sdk::totem_core::{Path, Provenance};
 use totem_adapter_sdk::SdkResult;
-use totem_adapter_sdk::totem_core::Provenance;
 
-use crate::schemas::{EnergyRole, EnergySummary, SourceTotals, TierTotals};
-use crate::tariff::{TariffSchedule, TariffTier};
+use crate::schemas::{EnergyPrice, EnergyRole, EnergySummary, SourceTotals, TierTotals};
+use crate::tariff::{TariffSchedule, TariffSegment, TariffTier, MAX_TARIFF_SPLITS};
+use crate::EnergyConfig;
+
+pub(crate) const MAX_PRICES: usize = 512;
 
 /// Upper bound on the number of distinct sources tracked by one [`EnergyTracker`].
 pub const MAX_TRACKED_SOURCES: usize = 256;
@@ -147,7 +152,7 @@ impl std::error::Error for EnergyError {}
 /// on the same Path's `power@1` readings only refresh live telemetry (`last_watts`,
 /// `samples`) and never contribute kWh or cost, so a meter that emits both Schemas is
 /// counted exactly once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceIntegrationMode {
     /// `power@1` readings are trapezoidally integrated and priced.
     PowerIntegrated,
@@ -156,12 +161,14 @@ pub enum SourceIntegrationMode {
 }
 
 /// Internal per-source accumulator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TrackedSource {
     role: EnergyRole,
     mode: SourceIntegrationMode,
     last_watts: Option<f64>,
     last_ts: Option<DateTime<Utc>>,
+    // A delayed counter can overlap power already charged before promotion.
+    integrated_until: Option<DateTime<Utc>>,
     last_energy_ts: Option<DateTime<Utc>>,
     last_cumulative_kwh: Option<f64>,
     kwh_in: f64,
@@ -176,6 +183,7 @@ impl TrackedSource {
             mode: SourceIntegrationMode::PowerIntegrated,
             last_watts: None,
             last_ts: None,
+            integrated_until: None,
             last_energy_ts: None,
             last_cumulative_kwh: None,
             kwh_in: 0.0,
@@ -217,6 +225,13 @@ pub struct EnergyTracker {
     max_gap_secs: i64,
     max_abs_watts: f64,
     max_delta_kwh: f64,
+    pub(crate) zone: Option<HomeZone>,
+    ledger: Ledger,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Ledger {
+    prices: BTreeMap<DateTime<Utc>, EnergyPrice>,
     sources: BTreeMap<String, TrackedSource>,
     grid_import_kwh: f64,
     grid_export_kwh: f64,
@@ -233,6 +248,16 @@ pub struct EnergyTracker {
     llm_derived: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Checkpoint<T> {
+    version: u8,
+    currency: String,
+    zone: Option<String>,
+    offset: Option<i32>,
+    price_source: Option<Path>,
+    ledger: T,
+}
+
 impl EnergyTracker {
     /// Creates an empty tracker for `tariff` with a stale-gap budget of `max_gap_secs`.
     pub fn new(tariff: TariffSchedule, max_gap_secs: i64) -> Self {
@@ -241,20 +266,8 @@ impl EnergyTracker {
             max_gap_secs,
             max_abs_watts: DEFAULT_MAX_ABS_WATTS,
             max_delta_kwh: DEFAULT_MAX_DELTA_KWH,
-            sources: BTreeMap::new(),
-            grid_import_kwh: 0.0,
-            grid_export_kwh: 0.0,
-            solar_kwh: 0.0,
-            battery_charge_kwh: 0.0,
-            battery_discharge_kwh: 0.0,
-            ev_charge_kwh: 0.0,
-            import_cost: 0.0,
-            export_credit: 0.0,
-            tier_breakdown: BTreeMap::new(),
-            window_start: None,
-            updated_at: None,
-            tainted_by_external: false,
-            llm_derived: false,
+            zone: None,
+            ledger: Ledger::default(),
         }
     }
 
@@ -290,23 +303,23 @@ impl EnergyTracker {
 
     /// Number of sources currently tracked (never above [`MAX_TRACKED_SOURCES`]).
     pub fn tracked_source_count(&self) -> usize {
-        self.sources.len()
+        self.ledger.sources.len()
     }
 
     /// Folds an incoming Event's provenance into the tracker's monotonic taint flags.
     pub fn note_provenance(&mut self, provenance: &Provenance) {
-        self.tainted_by_external |= provenance.tainted_by_external;
-        self.llm_derived |= provenance.llm_derived;
+        self.ledger.tainted_by_external |= provenance.tainted_by_external;
+        self.ledger.llm_derived |= provenance.llm_derived;
     }
 
     /// Returns `true` once any consumed reading was tainted by external input.
     pub fn tainted_by_external(&self) -> bool {
-        self.tainted_by_external
+        self.ledger.tainted_by_external
     }
 
     /// Returns `true` once any consumed reading was produced by a language model.
     pub fn llm_derived(&self) -> bool {
-        self.llm_derived
+        self.ledger.llm_derived
     }
 
     /// Admits one `power@1` sample and integrates it against the source's previous sample.
@@ -349,12 +362,9 @@ impl EnergyTracker {
         }
         self.ensure_source(source, role)?;
 
-        if self.source_mode(source) == SourceIntegrationMode::EnergyCounter {
-            self.record_telemetry(source, ts, watts);
-            return Ok(());
-        }
-
+        let today = self.advance_day(ts);
         let previous = self
+            .ledger
             .sources
             .get(source)
             .and_then(|tracked| tracked.last_watts.zip(tracked.last_ts));
@@ -368,14 +378,16 @@ impl EnergyTracker {
             return Ok(());
         }
         let gap_micros = duration_micros(ts.signed_duration_since(previous_ts));
-        if gap_micros > self.max_gap_secs.saturating_mul(1_000_000) {
+        if self.source_mode(source) == SourceIntegrationMode::EnergyCounter
+            || gap_micros > self.max_gap_secs.saturating_mul(1_000_000)
+        {
             self.record_power_sample(source, ts, watts);
             return Ok(());
         }
 
         let segments = power_segments(role, previous_ts, previous_watts, ts, watts);
         for (segment_start, segment_start_watts, segment_end, segment_end_watts) in segments {
-            let splits = self.tariff.split_interval(segment_start, segment_end);
+            let splits = self.priced_segments(segment_start.max(today), segment_end);
             for (piece_start, piece_end, tier) in splits {
                 let dt_secs = duration_micros(piece_end.signed_duration_since(piece_start)) as f64
                     / 1_000_000.0;
@@ -402,6 +414,9 @@ impl EnergyTracker {
                 }
                 let effective = effective_role(role, kwh > 0.0);
                 self.accumulate(source, effective, &tier, kwh.abs())?;
+                if let Some(meter) = self.ledger.sources.get_mut(source) {
+                    meter.integrated_until = Some(piece_end);
+                }
             }
         }
 
@@ -453,24 +468,17 @@ impl EnergyTracker {
         if role.is_signed() {
             return Err(EnergyError::SignedRoleEnergyReading { role });
         }
-        self.ensure_source(source, role)?;
-
-        // An `energy@1` counter is authoritative for this Path from now on, even if the
-        // reading itself is later ignored as a duplicate.
-        self.set_mode(source, SourceIntegrationMode::EnergyCounter);
-
         let previous_ts = self
+            .ledger
             .sources
             .get(source)
             .and_then(|tracked| tracked.last_energy_ts);
-        if let Some(previous_ts) = previous_ts {
-            if ts <= previous_ts {
-                // Duplicate or out-of-order counter sample: ignore it.
-                return Ok(());
-            }
+        if previous_ts.is_some_and(|prev| ts <= prev) {
+            return self.ensure_source(source, role);
         }
 
         let previous = self
+            .ledger
             .sources
             .get(source)
             .and_then(|tracked| tracked.last_cumulative_kwh);
@@ -489,14 +497,7 @@ impl EnergyTracker {
             }
         };
 
-        if !delta.is_finite() {
-            return Err(EnergyError::OutOfRange {
-                field: "delta_kwh",
-                value: delta,
-                limit: self.max_delta_kwh,
-            });
-        }
-        if delta > self.max_delta_kwh {
+        if !delta.is_finite() || delta > self.max_delta_kwh {
             return Err(EnergyError::OutOfRange {
                 field: "delta_kwh",
                 value: delta,
@@ -504,17 +505,32 @@ impl EnergyTracker {
             });
         }
 
-        if delta > 0.0 {
-            let tier = self.tariff.tier_at(ts).clone();
-            self.accumulate(source, role, &tier, delta)?;
-        }
-
-        if let Some(tracked) = self.sources.get_mut(source) {
-            if let Some(counter) = next_counter {
-                tracked.last_cumulative_kwh = Some(counter);
+        self.ensure_source(source, role)?;
+        let today = self.advance_day(ts);
+        if delta > 0.0 && ts >= today {
+            if let Some(start) = previous_ts {
+                let span = (ts - start).as_seconds_f64();
+                let covered = self.ledger.sources[source].integrated_until.unwrap_or(start);
+                for (a, b, tier) in self.priced_segments(start.max(today).max(covered), ts) {
+                    self.accumulate(
+                        source,
+                        role,
+                        &tier,
+                        delta * ((b - a).as_seconds_f64() / span),
+                    )?;
+                }
+            } else {
+                self.accumulate(source, role, &self.rate_at(ts), delta)?;
             }
+        }
+
+        if let Some(tracked) = self.ledger.sources.get_mut(source) {
+            tracked.mode = SourceIntegrationMode::EnergyCounter;
+            tracked.last_cumulative_kwh = next_counter;
             tracked.last_energy_ts = Some(ts);
-            tracked.samples += 1;
+            if self.ledger.window_start.is_none_or(|start| ts >= start) {
+                tracked.samples = tracked.samples.saturating_add(1);
+            }
         }
         self.touch(ts);
         Ok(())
@@ -525,22 +541,23 @@ impl EnergyTracker {
     /// Every numeric field is scrubbed to a finite value, so a summary can never carry
     /// `NaN` or an infinity even if a caller mutated a public field.
     pub fn summary(&self, include_sources: bool) -> EnergySummary {
-        let reference = self.updated_at.unwrap_or_else(Utc::now);
-        let window_start = self.window_start.unwrap_or(reference);
-        let active_tier = self.tariff.tier_at(reference);
-        let grid_import_kwh = finite_or_zero(self.grid_import_kwh);
-        let grid_export_kwh = finite_or_zero(self.grid_export_kwh);
-        let solar_kwh = finite_or_zero(self.solar_kwh);
+        let reference = self.ledger.updated_at.unwrap_or_else(Utc::now);
+        let window_start = self.ledger.window_start.unwrap_or(reference);
+        let active_tier = self.rate_at(reference);
+        let grid_import_kwh = finite_or_zero(self.ledger.grid_import_kwh);
+        let grid_export_kwh = finite_or_zero(self.ledger.grid_export_kwh);
+        let solar_kwh = finite_or_zero(self.ledger.solar_kwh);
         let self_consumed_solar_kwh = finite_or_zero((solar_kwh - grid_export_kwh).max(0.0));
         let self_consumption_ratio = if solar_kwh <= 0.0 {
             0.0
         } else {
             finite_or_zero((self_consumed_solar_kwh / solar_kwh).clamp(0.0, 1.0))
         };
-        let import_cost = finite_or_zero(self.import_cost);
-        let export_credit = finite_or_zero(self.export_credit);
+        let import_cost = finite_or_zero(self.ledger.import_cost);
+        let export_credit = finite_or_zero(self.ledger.export_credit);
         let sources = if include_sources {
-            self.sources
+            self.ledger
+                .sources
                 .iter()
                 .map(|(id, tracked)| (id.clone(), tracked.totals()))
                 .collect()
@@ -548,6 +565,7 @@ impl EnergyTracker {
             BTreeMap::new()
         };
         let tier_breakdown = self
+            .ledger
             .tier_breakdown
             .iter()
             .map(|(name, totals)| {
@@ -569,9 +587,9 @@ impl EnergyTracker {
             grid_import_kwh,
             grid_export_kwh,
             solar_kwh,
-            battery_charge_kwh: finite_or_zero(self.battery_charge_kwh),
-            battery_discharge_kwh: finite_or_zero(self.battery_discharge_kwh),
-            ev_charge_kwh: finite_or_zero(self.ev_charge_kwh),
+            battery_charge_kwh: finite_or_zero(self.ledger.battery_charge_kwh),
+            battery_discharge_kwh: finite_or_zero(self.ledger.battery_discharge_kwh),
+            ev_charge_kwh: finite_or_zero(self.ledger.ev_charge_kwh),
             net_grid_kwh: finite_or_zero(grid_import_kwh - grid_export_kwh),
             self_consumed_solar_kwh,
             self_consumption_ratio,
@@ -589,21 +607,16 @@ impl EnergyTracker {
 
     /// Returns the accumulation mode currently in force for `source`.
     pub fn source_mode(&self, source: &str) -> SourceIntegrationMode {
-        self.sources
+        self.ledger
+            .sources
             .get(source)
             .map_or(SourceIntegrationMode::PowerIntegrated, |tracked| {
                 tracked.mode
             })
     }
 
-    fn set_mode(&mut self, source: &str, mode: SourceIntegrationMode) {
-        if let Some(tracked) = self.sources.get_mut(source) {
-            tracked.mode = mode;
-        }
-    }
-
     fn ensure_source(&mut self, source: &str, role: EnergyRole) -> Result<(), EnergyError> {
-        if let Some(existing) = self.sources.get(source) {
+        if let Some(existing) = self.ledger.sources.get(source) {
             if existing.role != role {
                 return Err(EnergyError::RoleConflict {
                     source: source.to_string(),
@@ -613,49 +626,275 @@ impl EnergyTracker {
             }
             return Ok(());
         }
-        if self.sources.len() >= MAX_TRACKED_SOURCES {
+        if self.ledger.sources.len() >= MAX_TRACKED_SOURCES {
             return Err(EnergyError::TooManySources {
                 limit: MAX_TRACKED_SOURCES,
             });
         }
-        self.sources
+        self.ledger
+            .sources
             .insert(source.to_string(), TrackedSource::new(role));
         Ok(())
     }
 
     fn record_power_sample(&mut self, source: &str, ts: DateTime<Utc>, watts: f64) {
-        if let Some(tracked) = self.sources.get_mut(source) {
+        if let Some(tracked) = self.ledger.sources.get_mut(source) {
             tracked.last_watts = Some(watts);
             tracked.last_ts = Some(ts);
-            tracked.samples += 1;
+            if self.ledger.window_start.is_none_or(|start| ts >= start) {
+                tracked.samples = tracked.samples.saturating_add(1);
+            }
         }
         self.touch(ts);
     }
 
-    /// Refreshes live telemetry for a source whose energy comes from a counter.
-    ///
-    /// No kWh and no cost are added here: the `energy@1` counter already covers them.
-    fn record_telemetry(&mut self, source: &str, ts: DateTime<Utc>, watts: f64) {
-        if let Some(tracked) = self.sources.get_mut(source) {
-            tracked.last_watts = Some(watts);
-            tracked.last_ts = Some(match tracked.last_ts {
-                Some(previous) => previous.max(ts),
-                None => ts,
-            });
-            tracked.samples += 1;
+    /// Advance the daily window without inventing a meter sample.
+    pub(crate) fn idle(&mut self, now: DateTime<Utc>) -> bool {
+        let midnight = self.midnight(now);
+        if self.ledger.updated_at.is_some_and(|ts| ts >= midnight) {
+            return false;
         }
-        self.touch(ts);
+        self.advance_day(midnight);
+        self.touch(midnight);
+        true
     }
 
     fn touch(&mut self, ts: DateTime<Utc>) {
-        self.window_start = Some(match self.window_start {
-            Some(current) => current.min(ts),
-            None => ts,
-        });
-        self.updated_at = Some(match self.updated_at {
-            Some(current) => current.max(ts),
-            None => ts,
-        });
+        self.ledger.updated_at = Some(self.ledger.updated_at.map_or(ts, |t| t.max(ts)));
+    }
+
+    fn midnight(&self, ts: DateTime<Utc>) -> DateTime<Utc> {
+        if let Some(zone) = self.zone {
+            return zone
+                .exact_time_on(zone.local_date(ts), 0, 0)
+                .expect("bounded date")
+                .at;
+        }
+        self.tariff
+            .to_utc(self.tariff.local_datetime(ts).date().into())
+    }
+
+    pub(crate) fn checkpoint(&self, config: &EnergyConfig) -> impl Serialize + '_ {
+        Checkpoint {
+            version: 1,
+            currency: self.tariff.currency.clone(),
+            zone: self.zone.and_then(|z| z.name()).map(str::to_owned),
+            offset: self
+                .zone
+                .is_none()
+                .then_some(self.tariff.utc_offset_minutes),
+            price_source: config.price_source.clone(),
+            ledger: &self.ledger,
+        }
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        config: &EnergyConfig,
+        bytes: &[u8],
+        now: Option<DateTime<Utc>>,
+    ) -> Option<()> {
+        let saved: Checkpoint<Ledger> = serde_json::from_slice(bytes).ok()?;
+        let mut state = saved.ledger;
+        let start = state.window_start?;
+        let end = state.updated_at?;
+        let valid_kwh = |v: f64| (0.0..=ABSOLUTE_MAX_KWH).contains(&v);
+        let valid_money = |v: f64| v.abs() <= ABSOLUTE_MAX_KWH;
+        if saved.version != 1
+            || saved.currency != self.tariff.currency
+            || saved.zone.as_deref() != self.zone.and_then(|z| z.name())
+            || saved.offset
+                != self
+                    .zone
+                    .is_none()
+                    .then_some(self.tariff.utc_offset_minutes)
+            || check_timestamp(start).is_err()
+            || check_timestamp(end).is_err()
+            || start > end
+            || start < self.midnight(end)
+            || now
+                .zip(config.max_future_skew_secs)
+                .is_some_and(|(now, skew)| end > now + Duration::seconds(skew))
+            || state.sources.len() > MAX_TRACKED_SOURCES
+            || state.prices.len() > MAX_PRICES
+            || state.tier_breakdown.len() > self.tariff.rules.len() + 2
+            || ![
+                state.grid_import_kwh,
+                state.grid_export_kwh,
+                state.solar_kwh,
+                state.battery_charge_kwh,
+                state.battery_discharge_kwh,
+                state.ev_charge_kwh,
+            ]
+            .into_iter()
+            .all(valid_kwh)
+            || !valid_money(state.import_cost)
+            || !valid_money(state.export_credit)
+            || state.tier_breakdown.values().any(|t| {
+                !valid_kwh(t.import_kwh)
+                    || !valid_kwh(t.export_kwh)
+                    || !valid_money(t.import_cost)
+                    || !valid_money(t.export_credit)
+            })
+        {
+            return None;
+        }
+        for (key, s) in &state.sources {
+            let path = Path::new(key).ok()?;
+            if (s.last_ts.is_none() && s.last_energy_ts.is_none())
+                || !config.subscribe_glob.matches(&path)
+                || config.resolve_role(&path, Some(s.role)) != Some(s.role)
+                || !valid_kwh(s.kwh_in)
+                || !valid_kwh(s.kwh_out)
+                || s.last_ts.is_some() != s.last_watts.is_some()
+                || s.integrated_until > s.last_ts
+                || s.last_watts.is_some_and(|w| {
+                    w.abs() > self.max_abs_watts || (w < 0.0 && !s.role.is_signed())
+                })
+                || s.last_cumulative_kwh
+                    .is_some_and(|k| !valid_kwh(k) || s.last_energy_ts.is_none())
+                || s.last_energy_ts.is_some() != (s.mode == SourceIntegrationMode::EnergyCounter)
+                || (s.role.is_signed() && s.last_energy_ts.is_some())
+                || [s.last_ts, s.last_energy_ts, s.integrated_until]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| check_timestamp(t).is_err() || t > end)
+                || s.samples == u64::MAX
+            {
+                return None;
+            }
+        }
+        let prices = std::mem::take(&mut state.prices);
+        self.ledger = state;
+        if saved.price_source.is_some() && saved.price_source == config.price_source {
+            for price in prices.into_values() {
+                self.accept_price(price);
+            }
+        }
+        Some(())
+    }
+
+    /// Roll only forward. A second meter may still be sending yesterday's samples.
+    fn advance_day(&mut self, ts: DateTime<Utc>) -> DateTime<Utc> {
+        let today = self.midnight(self.ledger.updated_at.map_or(ts, |t| t.max(ts)));
+        if self.ledger.window_start.is_some_and(|start| start < today) {
+            let old = std::mem::take(&mut self.ledger);
+            self.ledger.sources = old.sources;
+            self.ledger.prices = old.prices;
+            self.ledger.tainted_by_external = old.tainted_by_external;
+            self.ledger.llm_derived = old.llm_derived;
+            for source in self.ledger.sources.values_mut() {
+                source.kwh_in = 0.0;
+                source.kwh_out = 0.0;
+                source.samples = 0;
+            }
+            self.ledger.updated_at = Some(today);
+            self.ledger.window_start = Some(today);
+            self.ledger.prices.retain(|_, price| price.end > today);
+        }
+        if ts >= today {
+            self.ledger.window_start = Some(self.ledger.window_start.map_or(ts, |t| t.min(ts)));
+        }
+        today
+    }
+
+    pub(crate) fn accept_price(&mut self, p: EnergyPrice) -> bool {
+        if p.start >= p.end
+            || check_timestamp(p.start).is_err()
+            || check_timestamp(p.end).is_err()
+            || p.currency != self.tariff.currency
+            || p.currency.len() != 3
+            || !p.currency.bytes().all(|b| b.is_ascii_uppercase())
+            || ![p.import_price_per_kwh, p.export_price_per_kwh]
+                .iter()
+                .all(|r| r.abs() <= 1e6)
+            || self
+                .ledger
+                .prices
+                .values()
+                .any(|old| old.start != p.start && old.start < p.end && p.start < old.end)
+        {
+            return false;
+        }
+        self.ledger.prices.insert(p.start, p);
+        if self.ledger.prices.len() > MAX_PRICES {
+            self.ledger.prices.pop_first();
+        }
+        true
+    }
+
+    fn dated_rate(&self, ts: DateTime<Utc>) -> Option<TariffTier> {
+        let (_, p) = self.ledger.prices.range(..=ts).next_back()?;
+        (ts < p.end).then(|| TariffTier {
+            name: "dynamic".into(),
+            import_rate_per_kwh: p.import_price_per_kwh,
+            export_rate_per_kwh: p.export_price_per_kwh,
+        })
+    }
+
+    fn rate_at(&self, ts: DateTime<Utc>) -> TariffTier {
+        if let Some(rate) = self.dated_rate(ts) {
+            return rate;
+        }
+        let local = self
+            .zone
+            .map_or_else(|| self.tariff.local_datetime(ts), |z| z.local(ts));
+        self.tariff.tier_at_local(local).clone()
+    }
+
+    // Only the current day contributes. Split it at clock changes and price edges,
+    // then reuse the tariff splitter for local rules and uncovered intervals.
+    fn priced_segments(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<TariffSegment> {
+        if end <= start {
+            return Vec::new();
+        }
+        let mut edges = vec![start, end];
+        if let Some(zone) = self.zone {
+            edges.extend(
+                offset_changes(&zone, start, end)
+                    .into_iter()
+                    .map(|(ts, _)| ts),
+            );
+        }
+        let first = self
+            .ledger
+            .prices
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+        for (_, p) in self.ledger.prices.range(first..end) {
+            edges.extend(
+                [p.start, p.end]
+                    .into_iter()
+                    .filter(|&t| t > start && t < end),
+            );
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        // Use a fixed offset only up to the next clock change. Avoid expanding
+        // historical outages into days of segments that no longer contribute.
+        let mut tariff = self.tariff.clone();
+        let mut pieces = Vec::new();
+        for pair in edges.windows(2) {
+            let (mut cursor, until) = (pair[0], pair[1]);
+            if let Some(price) = self.dated_rate(cursor) {
+                pieces.push((cursor, until, price));
+                continue;
+            }
+            if let Some(zone) = self.zone {
+                tariff.utc_offset_minutes = zone.offset_minutes_at(cursor);
+            }
+            while cursor < until {
+                let mut batch = tariff.split_interval(cursor, until);
+                // At the cap the final piece absorbs all remaining time. Re-split that tail.
+                if batch.len() == MAX_TARIFF_SPLITS {
+                    batch.pop();
+                }
+                cursor = batch.last().expect("positive interval").1;
+                pieces.extend(batch);
+            }
+        }
+        pieces
     }
 
     /// Adds `kwh` (and its price) to the totals for `role` at `tier`.
@@ -674,133 +913,62 @@ impl EnergyTracker {
 
         // Signed roles are decomposed into import/export or charge/discharge by
         // `effective_role` before they reach this point.
-        let counts_in = match role {
-            EnergyRole::GridImport
-            | EnergyRole::Solar
-            | EnergyRole::BatteryCharge
-            | EnergyRole::EvCharger => true,
-            EnergyRole::GridExport | EnergyRole::BatteryDischarge => false,
+        let day = &mut self.ledger;
+        let (group, counts_in) = match role {
+            EnergyRole::GridImport => (&mut day.grid_import_kwh, true),
+            EnergyRole::GridExport => (&mut day.grid_export_kwh, false),
+            EnergyRole::Solar => (&mut day.solar_kwh, true),
+            EnergyRole::BatteryCharge => (&mut day.battery_charge_kwh, true),
+            EnergyRole::BatteryDischarge => (&mut day.battery_discharge_kwh, false),
+            EnergyRole::EvCharger => (&mut day.ev_charge_kwh, true),
             EnergyRole::GridNet | EnergyRole::BatteryNet => return Ok(()),
         };
-
-        let group_total = match role {
-            EnergyRole::GridImport => self.grid_import_kwh,
-            EnergyRole::GridExport => self.grid_export_kwh,
-            EnergyRole::Solar => self.solar_kwh,
-            EnergyRole::BatteryCharge => self.battery_charge_kwh,
-            EnergyRole::BatteryDischarge => self.battery_discharge_kwh,
-            EnergyRole::EvCharger => self.ev_charge_kwh,
-            EnergyRole::GridNet | EnergyRole::BatteryNet => 0.0,
+        let group_total = ensure_finite(*group + kwh, "group_kwh", ABSOLUTE_MAX_KWH)?;
+        let tracked = day.sources.get_mut(source).expect("admitted source");
+        let meter = if counts_in {
+            &mut tracked.kwh_in
+        } else {
+            &mut tracked.kwh_out
         };
-        let group_total = ensure_finite(group_total + kwh, "group_kwh", ABSOLUTE_MAX_KWH)?;
+        let meter_total = ensure_finite(*meter + kwh, "source_kwh", ABSOLUTE_MAX_KWH)?;
 
-        // Money and per-tier totals only exist for the two grid roles.
-        let money = match role {
-            EnergyRole::GridImport => {
+        // Stage each priced segment before committing either the tier or daily totals.
+        if matches!(role, EnergyRole::GridImport | EnergyRole::GridExport) {
+            let mut totals = day
+                .tier_breakdown
+                .get(&tier.name)
+                .cloned()
+                .unwrap_or_default();
+            if counts_in {
                 let cost = ensure_finite(
                     kwh * tier.import_rate_per_kwh,
                     "import_cost",
                     self.max_delta_kwh,
                 )?;
-                let total =
-                    ensure_finite(self.import_cost + cost, "import_cost", ABSOLUTE_MAX_KWH)?;
-                let tier_now = self
-                    .tier_breakdown
-                    .get(&tier.name)
-                    .cloned()
-                    .unwrap_or_default();
-                let tier_kwh = ensure_finite(
-                    tier_now.import_kwh + kwh,
-                    "tier_import_kwh",
-                    ABSOLUTE_MAX_KWH,
-                )?;
-                let tier_money = ensure_finite(
-                    tier_now.import_cost + cost,
-                    "tier_import_cost",
-                    ABSOLUTE_MAX_KWH,
-                )?;
-                Some((total, tier_kwh, tier_money))
-            }
-            EnergyRole::GridExport => {
+                totals.add_import(kwh, cost);
+                ensure_finite(totals.import_kwh, "tier_import_kwh", ABSOLUTE_MAX_KWH)?;
+                ensure_finite(totals.import_cost, "tier_import_cost", ABSOLUTE_MAX_KWH)?;
+                day.import_cost =
+                    ensure_finite(day.import_cost + cost, "import_cost", ABSOLUTE_MAX_KWH)?;
+            } else {
                 let credit = ensure_finite(
                     kwh * tier.export_rate_per_kwh,
                     "export_credit",
                     self.max_delta_kwh,
                 )?;
-                let total = ensure_finite(
-                    self.export_credit + credit,
+                totals.add_export(kwh, credit);
+                ensure_finite(totals.export_kwh, "tier_export_kwh", ABSOLUTE_MAX_KWH)?;
+                ensure_finite(totals.export_credit, "tier_export_credit", ABSOLUTE_MAX_KWH)?;
+                day.export_credit = ensure_finite(
+                    day.export_credit + credit,
                     "export_credit",
                     ABSOLUTE_MAX_KWH,
                 )?;
-                let tier_now = self
-                    .tier_breakdown
-                    .get(&tier.name)
-                    .cloned()
-                    .unwrap_or_default();
-                let tier_kwh = ensure_finite(
-                    tier_now.export_kwh + kwh,
-                    "tier_export_kwh",
-                    ABSOLUTE_MAX_KWH,
-                )?;
-                let tier_money = ensure_finite(
-                    tier_now.export_credit + credit,
-                    "tier_export_credit",
-                    ABSOLUTE_MAX_KWH,
-                )?;
-                Some((total, tier_kwh, tier_money))
             }
-            _ => None,
-        };
-
-        let source_total = match self.sources.get(source) {
-            Some(tracked) => {
-                let current = if counts_in {
-                    tracked.kwh_in
-                } else {
-                    tracked.kwh_out
-                };
-                Some(ensure_finite(
-                    current + kwh,
-                    "source_kwh",
-                    ABSOLUTE_MAX_KWH,
-                )?)
-            }
-            None => None,
-        };
-
-        // Commit only once every candidate is known to be finite.
-        match role {
-            EnergyRole::GridImport => self.grid_import_kwh = group_total,
-            EnergyRole::GridExport => self.grid_export_kwh = group_total,
-            EnergyRole::Solar => self.solar_kwh = group_total,
-            EnergyRole::BatteryCharge => self.battery_charge_kwh = group_total,
-            EnergyRole::BatteryDischarge => self.battery_discharge_kwh = group_total,
-            EnergyRole::EvCharger => self.ev_charge_kwh = group_total,
-            EnergyRole::GridNet | EnergyRole::BatteryNet => {}
+            day.tier_breakdown.insert(tier.name.clone(), totals);
         }
-        if let Some((total, tier_kwh, tier_money)) = money {
-            let entry = self.tier_breakdown.entry(tier.name.clone()).or_default();
-            match role {
-                EnergyRole::GridImport => {
-                    self.import_cost = total;
-                    entry.import_kwh = tier_kwh;
-                    entry.import_cost = tier_money;
-                }
-                EnergyRole::GridExport => {
-                    self.export_credit = total;
-                    entry.export_kwh = tier_kwh;
-                    entry.export_credit = tier_money;
-                }
-                _ => {}
-            }
-        }
-        if let (Some(total), Some(tracked)) = (source_total, self.sources.get_mut(source)) {
-            if counts_in {
-                tracked.kwh_in = total;
-            } else {
-                tracked.kwh_out = total;
-            }
-        }
+        *group = group_total;
+        *meter = meter_total;
         Ok(())
     }
 }
@@ -954,6 +1122,57 @@ mod tests {
 
     fn flat_tariff() -> TariffSchedule {
         TariffSchedule::flat("USD", 0.10, 0.10).unwrap()
+    }
+
+    #[test]
+    fn midnight_keeps_each_baseline_and_never_reopens_yesterday() {
+        let mut t = EnergyTracker::new(flat_tariff(), 3600);
+        let role = EnergyRole::GridImport;
+        let before = at(23, 30);
+        let after = before + Duration::hours(1);
+        t.ingest_energy("/grid", role, before, 40.0, true).unwrap();
+        t.ingest_power("/pv", EnergyRole::Solar, before, 0.0)
+            .unwrap();
+        t.ingest_energy("/grid", role, after, 42.0, true).unwrap();
+        t.ingest_power("/pv", EnergyRole::Solar, after, 2000.0)
+            .unwrap();
+        t.ingest_energy("/late", role, before, 99.0, false).unwrap();
+        let s = t.summary(true);
+        assert_eq!(s.window_start, before + Duration::minutes(30));
+        assert_eq!(s.grid_import_kwh, 1.0);
+        assert_eq!(s.solar_kwh, 0.75);
+        assert_eq!(s.sources["/grid"].samples, 1);
+        assert_eq!(s.tier_breakdown["flat"].import_cost, 0.1);
+    }
+
+    #[test]
+    fn idle_rollover_follows_both_clock_changes_and_keeps_counter_mode() {
+        let mut t = EnergyTracker::new(flat_tariff(), 3600);
+        t.zone = Some(HomeZone::named("Europe/Amsterdam").unwrap());
+        for (month, day, hour) in [(3, 29, 22), (10, 25, 23)] {
+            let midnight = Utc.with_ymd_and_hms(2026, month, day, hour, 0, 0).unwrap();
+            let before = midnight - Duration::minutes(30);
+            let role = EnergyRole::GridImport;
+            let base = month as f64 * 10.0;
+            t.ingest_energy("/grid", role, before, base, true).unwrap();
+            t.ingest_energy("/aux", role, before, 5.0, false).unwrap();
+            assert!(!t.idle(midnight - Duration::seconds(1)));
+            let mut config = EnergyConfig::new(flat_tariff())
+                .with_binding("/**", role)
+                .unwrap();
+            config.zone = t.zone;
+            let bytes = serde_json::to_vec(&t.checkpoint(&config)).unwrap();
+            t = EnergyTracker::new(flat_tariff(), 3600);
+            t.zone = config.zone;
+            t.restore(&config, &bytes, Some(midnight)).unwrap();
+            assert!(t.idle(midnight));
+            assert_eq!(t.summary(false).grid_import_kwh, 0.0);
+            let after = midnight + Duration::minutes(30);
+            t.ingest_power("/grid", role, after, 2000.0).unwrap();
+            t.ingest_energy("/grid", role, after, base + 2.0, true)
+                .unwrap();
+            assert_eq!(t.summary(false).grid_import_kwh, 1.0);
+        }
     }
 
     #[test]
@@ -1579,6 +1798,18 @@ mod tests {
         assert!((totals.kwh_in - 3.5).abs() < 1e-9);
         assert_eq!(totals.last_watts, Some(2_000.0));
         assert_eq!(totals.samples, 6);
+    }
+
+    #[test]
+    fn late_counter_baseline_cannot_charge_a_power_interval_twice() {
+        let mut t = EnergyTracker::new(flat_tariff(), 3600);
+        let role = EnergyRole::GridImport;
+        t.ingest_power("/grid", role, at(10, 0), 1000.0).unwrap();
+        t.ingest_power("/grid", role, at(10, 30), 1000.0).unwrap();
+        t.ingest_energy("/grid", role, at(10, 0), 8.0, true).unwrap();
+        t.ingest_power("/grid", role, at(11, 0), 1000.0).unwrap();
+        t.ingest_energy("/grid", role, at(11, 0), 9.0, true).unwrap();
+        assert_eq!(t.summary(false).grid_import_kwh, 1.0);
     }
 
     #[test]

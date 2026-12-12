@@ -157,6 +157,7 @@ fn sources_with(history: totem_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             vec![
                 s::power_schema(),
                 s::energy_schema(),
+                s::energy_price_schema(),
                 s::energy_summary_schema(),
                 s::energy_summary_request_schema(),
             ]

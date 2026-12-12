@@ -5,7 +5,7 @@
 //! `Route`, `Grant`) with `EgressRule::None` (zero network access).
 //!
 //! The Adapter is a passive observer: it subscribes to `power@1` and `energy@1` Facts
-//! emitted by meters, integrates them trapezoidally over a [`TariffSchedule`], and
+//! emitted by meters, applies an optional `energy_price@1` feed over a [`TariffSchedule`], and
 //! answers `energy.summary.request@1` with `energy.summary@1`. It also emits
 //! `energy.summary@1` Facts causally linked to each admitted reading, so a Flow can
 //! react to energy and cost without polling.
@@ -36,7 +36,8 @@ pub mod tariff;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use parking_lot::Mutex;
+use std::io::Read;
+use tokio::sync::watch;
 use totem_adapter_sdk::totem_core::{
     AdapterContext, DeliveryClass, Event, EventKind, GrantTarget, Path, PathGlob, Provenance,
     RouteFilter, SchemaPattern, ThingId,
@@ -51,8 +52,9 @@ pub use integrator::{
     DEFAULT_MAX_GAP_SECS, MAX_TIMESTAMP_YEAR, MAX_TRACKED_SOURCES, MIN_TIMESTAMP_YEAR,
 };
 pub use schemas::{
-    energy, energy_summary, energy_summary_request, power, EnergyReading, EnergyRole,
-    EnergySummary, EnergySummaryRequest, PowerReading, SourceTotals, TierTotals,
+    energy, energy_price, energy_summary, energy_summary_request, power, EnergyPrice,
+    EnergyReading, EnergyRole, EnergySummary, EnergySummaryRequest, PowerReading, SourceTotals,
+    TierTotals,
 };
 pub use tariff::{DayFilter, TariffRule, TariffSchedule, TariffSegment, TariffTier};
 
@@ -95,6 +97,12 @@ pub struct EnergyConfig {
     pub bindings: Vec<EnergySourceBinding>,
     /// Time-of-use tariff used to price grid energy.
     pub tariff: TariffSchedule,
+    /// Follow the hub zone instead of the tariff's explicit fixed offset.
+    pub zone: Option<totem_adapter_flow::HomeZone>,
+    /// Exact Thing publishing dated prices, independent of the meter glob.
+    pub price_source: Option<Path>,
+    /// Private checkpoint file, when running with persistent storage.
+    pub snapshot: Option<std::path::PathBuf>,
     /// Longest interval, in seconds, that is integrated across a sample gap.
     pub max_gap_secs: i64,
     /// Whether every admitted reading also emits an `energy.summary@1` Fact.
@@ -127,6 +135,9 @@ impl EnergyConfig {
             subscribe_glob: PathGlob::any(),
             bindings: Vec::new(),
             tariff,
+            zone: None,
+            price_source: None,
+            snapshot: None,
             max_gap_secs: DEFAULT_MAX_GAP_SECS,
             emit_on_update: true,
             max_backfill_secs: Some(DEFAULT_MAX_BACKFILL_SECS),
@@ -198,135 +209,6 @@ impl EnergyConfig {
     pub fn summary_path(&self) -> SdkResult<Path> {
         summary_path_for(&self.owned_prefix)
     }
-}
-
-/// Thread-safe energy accumulator shared by the observer loop and Request handlers.
-pub struct EnergyEngine {
-    tracker: Mutex<EnergyTracker>,
-    bindings: Vec<EnergySourceBinding>,
-    emit_on_update: bool,
-    allow_self_declared_roles: bool,
-    max_backfill_secs: Option<i64>,
-    max_future_skew_secs: Option<i64>,
-}
-
-impl EnergyEngine {
-    /// Builds an engine from `config`, validating the tariff, gap budget and windows.
-    pub fn new(config: &EnergyConfig) -> SdkResult<Self> {
-        config.tariff.validate()?;
-        integrator::validate_max_gap_secs(config.max_gap_secs)?;
-        integrator::validate_limits(config.max_abs_watts, config.max_delta_kwh)?;
-        validate_skew("max_backfill_secs", config.max_backfill_secs)?;
-        validate_skew("max_future_skew_secs", config.max_future_skew_secs)?;
-        Ok(Self {
-            tracker: Mutex::new(
-                EnergyTracker::new(config.tariff.clone(), config.max_gap_secs)
-                    .with_limits(config.max_abs_watts, config.max_delta_kwh),
-            ),
-            bindings: config.bindings.clone(),
-            emit_on_update: config.emit_on_update,
-            allow_self_declared_roles: config.allow_self_declared_roles,
-            max_backfill_secs: config.max_backfill_secs,
-            max_future_skew_secs: config.max_future_skew_secs,
-        })
-    }
-
-    /// Returns a snapshot of the accumulated totals.
-    pub fn summary(&self, include_sources: bool) -> EnergySummary {
-        self.tracker.lock().summary(include_sources)
-    }
-
-    /// Number of sources currently tracked.
-    pub fn tracked_source_count(&self) -> usize {
-        self.tracker.lock().tracked_source_count()
-    }
-
-    /// Returns `true` once any consumed reading was tainted by external input.
-    pub fn tainted_by_external(&self) -> bool {
-        self.tracker.lock().tainted_by_external()
-    }
-
-    /// Returns `true` once any consumed reading was produced by a language model.
-    pub fn llm_derived(&self) -> bool {
-        self.tracker.lock().llm_derived()
-    }
-
-    /// Returns `true` when each admitted reading also emits a summary Fact.
-    pub fn emit_on_update(&self) -> bool {
-        self.emit_on_update
-    }
-
-    /// Folds an incoming Event's provenance into the monotonic taint flags.
-    pub fn note_provenance(&self, provenance: &Provenance) {
-        self.tracker.lock().note_provenance(provenance);
-    }
-
-    /// Admits a `power@1` reading, returning the role it was attributed to.
-    ///
-    /// Returns `Ok(None)` when neither a binding nor (if enabled) the payload names a
-    /// role, in which case the reading is deliberately not counted. A timestamp outside
-    /// the configured bus window is rejected before the tracker is touched.
-    pub fn ingest_power(
-        &self,
-        path: &Path,
-        reading: &PowerReading,
-        timestamp: DateTime<Utc>,
-    ) -> Result<Option<EnergyRole>, EnergyError> {
-        self.check_bus_timestamp(timestamp)?;
-        let Some(role) = self.resolve_role(path, reading.role) else {
-            return Ok(None);
-        };
-        self.tracker
-            .lock()
-            .ingest_power(path.as_str(), role, timestamp, reading.watts)?;
-        Ok(Some(role))
-    }
-
-    /// Admits an `energy@1` reading, returning the role it was attributed to.
-    pub fn ingest_energy(
-        &self,
-        path: &Path,
-        reading: &EnergyReading,
-        timestamp: DateTime<Utc>,
-    ) -> Result<Option<EnergyRole>, EnergyError> {
-        self.check_bus_timestamp(timestamp)?;
-        let Some(role) = self.resolve_role(path, reading.role) else {
-            return Ok(None);
-        };
-        self.tracker.lock().ingest_energy(
-            path.as_str(),
-            role,
-            timestamp,
-            reading.kwh,
-            reading.cumulative,
-        )?;
-        Ok(Some(role))
-    }
-
-    /// Rejects a reading dated too far behind or ahead of the bus clock.
-    ///
-    /// This runs before the tracker sees the reading, so a forged far-future timestamp
-    /// can neither poison `updated_at` nor create a tracked source.
-    fn check_bus_timestamp(&self, timestamp: DateTime<Utc>) -> Result<(), EnergyError> {
-        let now = Utc::now();
-        if let Some(max_backfill) = self.max_backfill_secs {
-            let earliest = now
-                .checked_sub_signed(Duration::seconds(max_backfill))
-                .unwrap_or(DateTime::<Utc>::MIN_UTC);
-            if timestamp < earliest {
-                return Err(EnergyError::TimestampSkew { timestamp });
-            }
-        }
-        if let Some(max_future) = self.max_future_skew_secs {
-            let latest = now
-                .checked_add_signed(Duration::seconds(max_future))
-                .unwrap_or(DateTime::<Utc>::MAX_UTC);
-            if timestamp > latest {
-                return Err(EnergyError::TimestampSkew { timestamp });
-            }
-        }
-        Ok(())
-    }
 
     /// Resolves the role for `path`, preferring the most specific binding.
     ///
@@ -348,6 +230,182 @@ impl EnergyEngine {
         } else {
             None
         }
+    }
+}
+
+/// Thread-safe energy accumulator shared by the observer loop and Request handlers.
+pub struct EnergyEngine {
+    tracker: watch::Sender<Arc<EnergyTracker>>,
+    config: EnergyConfig,
+}
+
+impl EnergyEngine {
+    /// Builds an engine from `config`, validating the tariff, gap budget and windows.
+    pub fn new(config: &EnergyConfig) -> SdkResult<Self> {
+        config.tariff.validate()?;
+        integrator::validate_max_gap_secs(config.max_gap_secs)?;
+        integrator::validate_limits(config.max_abs_watts, config.max_delta_kwh)?;
+        validate_skew("max_backfill_secs", config.max_backfill_secs)?;
+        validate_skew("max_future_skew_secs", config.max_future_skew_secs)?;
+        let mut tracker = EnergyTracker::new(config.tariff.clone(), config.max_gap_secs)
+            .with_limits(config.max_abs_watts, config.max_delta_kwh);
+        tracker.zone = config.zone;
+        let now = config.max_backfill_secs.map(|_| Utc::now());
+        if let Some(path) = &config.snapshot {
+            let mut bytes = Vec::new();
+            match std::fs::File::open(path).and_then(|f| f.take(1_048_577).read_to_end(&mut bytes))
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(n) if n <= 1_048_576 && tracker.restore(config, &bytes, now).is_some() => {}
+                _ => tracing::warn!("Ignoring an unreadable or incompatible energy checkpoint"),
+            }
+        }
+        if let Some(now) = now {
+            tracker.idle(now);
+        }
+        Ok(Self {
+            tracker: watch::Sender::new(Arc::new(tracker)),
+            config: config.clone(),
+        })
+    }
+
+    /// Returns a snapshot of the accumulated totals.
+    pub fn summary(&self, include_sources: bool) -> EnergySummary {
+        let snapshot = self.tracker.borrow().clone();
+        snapshot.summary(include_sources)
+    }
+
+    /// Number of sources currently tracked.
+    pub fn tracked_source_count(&self) -> usize {
+        self.tracker.borrow().tracked_source_count()
+    }
+
+    /// Returns `true` once any consumed reading was tainted by external input.
+    pub fn tainted_by_external(&self) -> bool {
+        self.tracker.borrow().tainted_by_external()
+    }
+
+    /// Returns `true` once any consumed reading was produced by a language model.
+    pub fn llm_derived(&self) -> bool {
+        self.tracker.borrow().llm_derived()
+    }
+
+    /// Returns `true` when each admitted reading also emits a summary Fact.
+    pub fn emit_on_update(&self) -> bool {
+        self.config.emit_on_update
+    }
+
+    /// Folds an incoming Event's provenance into the monotonic taint flags.
+    pub fn note_provenance(&self, provenance: &Provenance) {
+        if provenance.tainted_by_external || provenance.llm_derived {
+            self.tracker
+                .send_modify(|state| Arc::make_mut(state).note_provenance(provenance));
+        }
+    }
+
+    /// Admits a `power@1` reading, returning the role it was attributed to.
+    ///
+    /// Returns `Ok(None)` when neither a binding nor (if enabled) the payload names a
+    /// role, in which case the reading is deliberately not counted. A timestamp outside
+    /// the configured bus window is rejected before the tracker is touched.
+    pub fn ingest_power(
+        &self,
+        path: &Path,
+        reading: &PowerReading,
+        timestamp: DateTime<Utc>,
+    ) -> Result<Option<EnergyRole>, EnergyError> {
+        self.check_bus_timestamp(timestamp)?;
+        let Some(role) = self.config.resolve_role(path, reading.role) else {
+            return Ok(None);
+        };
+        let mut result = Ok(());
+        self.tracker.send_modify(|state| {
+            result =
+                Arc::make_mut(state).ingest_power(path.as_str(), role, timestamp, reading.watts);
+        });
+        result.map(|_| Some(role))
+    }
+
+    /// Admits an `energy@1` reading, returning the role it was attributed to.
+    pub fn ingest_energy(
+        &self,
+        path: &Path,
+        reading: &EnergyReading,
+        timestamp: DateTime<Utc>,
+    ) -> Result<Option<EnergyRole>, EnergyError> {
+        self.check_bus_timestamp(timestamp)?;
+        let Some(role) = self.config.resolve_role(path, reading.role) else {
+            return Ok(None);
+        };
+        let mut result = Ok(());
+        self.tracker.send_modify(|state| {
+            result = Arc::make_mut(state).ingest_energy(
+                path.as_str(),
+                role,
+                timestamp,
+                reading.kwh,
+                reading.cumulative,
+            );
+        });
+        result.map(|_| Some(role))
+    }
+
+    fn observe(&self, event: &Event) -> SdkResult<bool> {
+        let path = &event.path;
+        if event.schema == energy_price() {
+            if self.config.price_source.as_ref() != Some(path) {
+                return Ok(false);
+            }
+            let price = serde_json::from_value(event.payload.clone())?;
+            return Ok(self.tracker.send_if_modified(|state| {
+                let tracker = Arc::make_mut(state);
+                if !tracker.accept_price(price) {
+                    return false;
+                }
+                tracker.note_provenance(&event.provenance);
+                true
+            }));
+        }
+        let result = if event.schema == power() {
+            let reading: PowerReading = serde_json::from_value(event.payload.clone())?;
+            self.note_provenance(&event.provenance);
+            self.ingest_power(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
+        } else {
+            let reading: EnergyReading = serde_json::from_value(event.payload.clone())?;
+            self.note_provenance(&event.provenance);
+            self.ingest_energy(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
+        };
+        result
+            .map(|role| role.is_some())
+            .map_err(|err| SdkError::handler("invalid_energy_reading", err.to_string()))
+    }
+
+    /// Rejects a reading dated too far behind or ahead of the bus clock.
+    ///
+    /// This runs before the tracker sees the reading, so a forged far-future timestamp
+    /// can neither poison `updated_at` nor create a tracked source.
+    fn check_bus_timestamp(&self, timestamp: DateTime<Utc>) -> Result<(), EnergyError> {
+        if self.config.max_backfill_secs.is_none() && self.config.max_future_skew_secs.is_none() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        if let Some(max_backfill) = self.config.max_backfill_secs {
+            let earliest = now
+                .checked_sub_signed(Duration::seconds(max_backfill))
+                .unwrap_or(DateTime::<Utc>::MIN_UTC);
+            if timestamp < earliest {
+                return Err(EnergyError::TimestampSkew { timestamp });
+            }
+        }
+        if let Some(max_future) = self.config.max_future_skew_secs {
+            let latest = now
+                .checked_add_signed(Duration::seconds(max_future))
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            if timestamp > latest {
+                return Err(EnergyError::TimestampSkew { timestamp });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -400,17 +458,21 @@ pub fn build_energy_app(config: EnergyConfig) -> SdkResult<(Arc<AdapterApp>, Arc
     let summary_path = config.summary_path()?;
     let summary_path_str = summary_path.as_str().to_string();
     let owned_prefix = config.owned_prefix.as_str().to_string();
-    let subscribe_glob = config.subscribe_glob.clone();
+    let subscribe_glob = &config.subscribe_glob;
 
     let request_engine = Arc::clone(&engine);
     let request_path = summary_path_str.clone();
     let run_engine = Arc::clone(&engine);
     let run_summary_path = summary_path;
-    let run_glob = subscribe_glob.clone();
 
-    let app = AdapterApp::builder("energy", &owned_prefix)?
+    let mut app = AdapterApp::builder("energy", &owned_prefix)?
         .version(env!("CARGO_PKG_VERSION"))
-        .egress_none()
+        .egress_none();
+    if let Some(path) = &config.price_source {
+        app = app.allow_receive(path.as_str(), SchemaPattern::Exact(energy_price()))?;
+    }
+    let app = app
+        .register_schema(EnergyPrice::schema_descriptor())
         .register_schema(PowerReading::schema_descriptor())
         .register_schema(EnergyReading::schema_descriptor())
         .emit_typed_schema::<EnergySummary>()
@@ -435,8 +497,7 @@ pub fn build_energy_app(config: EnergyConfig) -> SdkResult<(Arc<AdapterApp>, Arc
         .on_run(move |rt| {
             let engine = Arc::clone(&run_engine);
             let summary_path = run_summary_path.clone();
-            let glob = run_glob.clone();
-            async move { run_ingest_loop(rt, engine, summary_path, glob).await }
+            async move { run_ingest_loop(rt, engine, summary_path).await }
         })
         .build()?;
 
@@ -489,7 +550,7 @@ fn emit_summary_fact(
     ctx: &AdapterContext,
     engine: &EnergyEngine,
     target: &SummaryTarget,
-    parent: &Event,
+    parent: Option<&Event>,
 ) {
     let summary = engine.summary(true);
     let payload = match serde_json::to_value(&summary) {
@@ -500,20 +561,27 @@ fn emit_summary_fact(
         }
     };
     let origin = ctx.manifest().principal_kind.origin();
-    let fact = Event::derived_from(
-        parent,
-        target.thing_id,
-        target.path.clone(),
-        schemas::energy_summary(),
-        payload,
-        EventKind::Fact,
-        ctx.principal().clone(),
-        origin,
-    )
-    .with_provenance(merge_taint(
-        Provenance::derive(&parent.provenance, origin),
-        engine,
-    ));
+    let mut fact = match parent {
+        Some(event) => Event::derived_from(
+            event,
+            target.thing_id,
+            target.path.clone(),
+            schemas::energy_summary(),
+            payload,
+            EventKind::Fact,
+            ctx.principal().clone(),
+            origin,
+        ),
+        None => Event::fact(
+            target.thing_id,
+            target.path.clone(),
+            schemas::energy_summary(),
+            payload,
+            ctx.principal().clone(),
+            origin,
+        ),
+    };
+    fact.provenance = merge_taint(fact.provenance, engine);
     if let Err(err) = ctx.emit(fact) {
         tracing::warn!(error = %err, "Could not publish the energy summary");
     }
@@ -526,12 +594,27 @@ fn merge_taint(mut provenance: Provenance, engine: &EnergyEngine) -> Provenance 
     provenance
 }
 
+/// A same-directory rename commits all totals and their meter baselines together.
+fn write_checkpoint(
+    snapshot: &EnergyTracker,
+    config: &EnergyConfig,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, &snapshot.checkpoint(config))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// Observer loop: integrate every `power@1` and `energy@1` Fact from a bound meter.
 async fn run_ingest_loop(
     rt: AdapterRuntime,
     engine: Arc<EnergyEngine>,
     summary_path: Path,
-    subscribe_glob: PathGlob,
 ) -> SdkResult<()> {
     let ctx = rt.ctx().clone();
     let Some(summary_thing) = rt.thing(summary_path.as_str()) else {
@@ -544,6 +627,7 @@ async fn run_ingest_loop(
         path: summary_path,
     };
 
+    let subscribe_glob = engine.config.subscribe_glob.clone();
     let power_sub = ctx.subscribe_observer(
         RouteFilter::new(
             GrantTarget::PathGlob(subscribe_glob.clone()),
@@ -561,92 +645,78 @@ async fn run_ingest_loop(
         DeliveryClass::Latest { capacity: 256 },
     );
 
+    let price_sub = engine.config.price_source.as_ref().map(|path| {
+        ctx.subscribe_observer(
+            RouteFilter::new(
+                GrantTarget::ExactPath(path.clone()),
+                SchemaPattern::Exact(energy_price()),
+            ),
+            DeliveryClass::Latest {
+                capacity: integrator::MAX_PRICES,
+            },
+        )
+    });
+    let mut changes = engine.tracker.subscribe();
+    // Align the checks to the minute so the idle rollover falls on midnight.
+    let period = std::time::Duration::from_secs(30);
+    let elapsed = engine
+        .config
+        .max_backfill_secs
+        .map_or(0, |_| Utc::now().timestamp_millis().rem_euclid(30_000));
+    let first =
+        tokio::time::Instant::now() + period - std::time::Duration::from_millis(elapsed as u64);
+    let mut timer = tokio::time::interval_at(first, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut shutdown = rt.shutdown();
     loop {
         if *shutdown.borrow() {
             break;
         }
-        tokio::select! {
+        let delivery = tokio::select! {
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
+                if changed.is_err() { break; }
+                continue;
             }
-            delivery = power_sub.recv() => {
-                let Some(delivery) = delivery else {
-                    break;
-                };
-                handle_power_event(&ctx, &engine, &target, &delivery.event);
-                if let Some(ack) = delivery.ack {
-                    ack.ack();
+            _ = timer.tick() => {
+                if engine.config.max_backfill_secs.is_some() {
+                    let now = Utc::now();
+                    if engine.tracker.send_if_modified(|state| Arc::make_mut(state).idle(now)) && engine.emit_on_update() {
+                        emit_summary_fact(&ctx, &engine, &target, None);
+                    }
                 }
-            }
-            delivery = energy_sub.recv() => {
-                let Some(delivery) = delivery else {
-                    break;
-                };
-                handle_energy_event(&ctx, &engine, &target, &delivery.event);
-                if let Some(ack) = delivery.ack {
-                    ack.ack();
+                if let Some(path) = engine.config.snapshot.as_ref().filter(|_| changes.has_changed().unwrap_or(false)) {
+                    let path = path.clone();
+                    let snapshot = changes.borrow_and_update().clone();
+                    let config = engine.config.clone();
+                    if !matches!(tokio::task::spawn_blocking(move || write_checkpoint(&snapshot, &config, &path)).await, Ok(Ok(()))) {
+                        tracing::warn!("Could not save the energy checkpoint");
+                        changes.mark_changed();
+                    }
                 }
+                continue;
             }
+            price = async { price_sub.as_ref()?.recv().await }, if price_sub.is_some() => price,
+            power = power_sub.recv() => power,
+            counter = energy_sub.recv() => counter,
+        };
+        let Some(delivery) = delivery else {
+            break;
+        };
+        let event = &delivery.event;
+        if event.kind == EventKind::Fact {
+            match engine.observe(event) {
+                Ok(true) if engine.emit_on_update() => {
+                    emit_summary_fact(&ctx, &engine, &target, Some(event))
+                }
+                Err(err) => {
+                    tracing::warn!(path = %event.path, error = %err, "Skipped an energy reading")
+                }
+                _ => {}
+            }
+        }
+        if let Some(ack) = delivery.ack {
+            ack.ack();
         }
     }
     Ok(())
-}
-
-fn handle_power_event(
-    ctx: &AdapterContext,
-    engine: &EnergyEngine,
-    target: &SummaryTarget,
-    event: &Event,
-) {
-    let reading: PowerReading = match serde_json::from_value(event.payload.clone()) {
-        Ok(reading) => reading,
-        Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "Skipped a power reading the hub could not read");
-            return;
-        }
-    };
-    let timestamp = reading.timestamp.unwrap_or(event.timestamp);
-    engine.note_provenance(&event.provenance);
-    match engine.ingest_power(&event.path, &reading, timestamp) {
-        Ok(Some(_role)) => {
-            if engine.emit_on_update() {
-                emit_summary_fact(ctx, engine, target, event);
-            }
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "Skipped a power reading");
-        }
-    }
-}
-
-fn handle_energy_event(
-    ctx: &AdapterContext,
-    engine: &EnergyEngine,
-    target: &SummaryTarget,
-    event: &Event,
-) {
-    let reading: EnergyReading = match serde_json::from_value(event.payload.clone()) {
-        Ok(reading) => reading,
-        Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "Skipped an energy reading the hub could not read");
-            return;
-        }
-    };
-    let timestamp = reading.timestamp.unwrap_or(event.timestamp);
-    engine.note_provenance(&event.provenance);
-    match engine.ingest_energy(&event.path, &reading, timestamp) {
-        Ok(Some(_role)) => {
-            if engine.emit_on_update() {
-                emit_summary_fact(ctx, engine, target, event);
-            }
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "Skipped an energy reading");
-        }
-    }
 }

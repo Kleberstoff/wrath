@@ -1817,6 +1817,9 @@ max_active_candidates = 128
                 require_path_prefix(&energy.owned_prefix, "energy.owned_prefix")?;
                 require_non_empty(&energy.subscribe_glob, "energy.subscribe_glob")?;
                 require_non_empty(&energy.currency, "energy.currency")?;
+                if let Some(path) = &energy.price_source {
+                    require_totem_path(path, "energy.price_source")?;
+                }
                 if let Some(offset) = energy.utc_offset_minutes.filter(|o| !(-720..=840).contains(o)) {
                     return Err(ConfigError::Validation(format!(
                         "energy.utc_offset_minutes ({offset}) must be in [-720, 840]"
@@ -6179,8 +6182,9 @@ pub struct EnergySection {
     pub subscribe_glob: String,
     /// ISO 4217 currency code used in rolled-up Facts.
     pub currency: String,
-    /// Local UTC offset in minutes, used to bucket readings by day. Unset follows the home's
-    /// time zone (`[daemon] time_zone`), at its offset when the hub starts.
+    /// Exact Thing path publishing dated electricity rates.
+    pub price_source: Option<String>,
+    /// Fixed offset in minutes. Unset follows the home's time zone including clock changes.
     pub utc_offset_minutes: Option<i32>,
     /// Fallback import price per kWh.
     pub default_import_rate: f64,
@@ -6209,6 +6213,7 @@ impl Default for EnergySection {
             owned_prefix: "/adapters/energy".to_string(),
             subscribe_glob: "/**".to_string(),
             currency: "USD".to_string(),
+            price_source: None,
             utc_offset_minutes: None,
             default_import_rate: 0.15,
             default_export_rate: 0.05,
@@ -13226,6 +13231,7 @@ radius_m = 150.0
 [energy]
 enabled = true
 owned_prefix = "/adapters/energy"
+price_source = "/prices/day-ahead"
 subscribe_glob = "/meters/**"
 currency = "EUR"
 utc_offset_minutes = 60
@@ -13245,6 +13251,9 @@ role = "grid_net"
             DaemonConfig::from_toml_str_with_env(&valid, |_| None).expect("valid energy config");
         let energy = config.energy.expect("energy section");
         assert_eq!(energy.bindings.len(), 2);
+        assert_eq!(energy.price_source.as_deref(), Some("/prices/day-ahead"));
+        let glob = valid.replace("/prices/day-ahead", "/prices/**");
+        assert!(DaemonConfig::from_toml_str_with_env(&glob, |_| None).is_err());
         assert_eq!(energy.currency, "EUR");
         assert!(energy.emit_on_update);
 

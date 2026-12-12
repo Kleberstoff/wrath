@@ -1220,7 +1220,7 @@ async fn start_integration(
         "presence" => start_presence_adapter(supervisor, grants, section!(presence)),
         "energy" => {
             let home = config.daemon.home_zone().unwrap_or_default();
-            start_energy_adapter(supervisor, grants, section!(energy), &home)
+            start_energy_adapter(supervisor, grants, section!(energy), &home, &config.daemon.data_dir)
         }
         "weather" => start_weather_adapter(supervisor, grants, section!(weather), vault),
         "config" => {
@@ -3493,11 +3493,14 @@ fn parse_energy_role(role: &str) -> Result<EnergyRole, DaemonError> {
     }
 }
 
+pub(crate) const ENERGY_STATE_FILE: &str = "energy.json";
+
 fn start_energy_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     energy: &crate::config::EnergySection,
     home: &totem_adapter_flow::HomeZone,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
     let tier = TariffTier::new(
         "default",
@@ -3514,6 +3517,14 @@ fn start_energy_adapter(
     .map_err(|err| adapter_failed("energy", err))?;
 
     let mut config = EnergyConfig::new(tariff);
+    config.zone = energy.utc_offset_minutes.is_none().then_some(*home);
+    config.snapshot = Some(data_dir.join(ENERGY_STATE_FILE));
+    config.price_source = energy
+        .price_source
+        .as_deref()
+        .map(|path| totem_core::Path::new(path.trim()))
+        .transpose()
+        .map_err(|err| adapter_failed("energy", err))?;
     config = config
         .with_owned_prefix(&energy.owned_prefix)
         .map_err(|err| adapter_failed("energy", err))?;

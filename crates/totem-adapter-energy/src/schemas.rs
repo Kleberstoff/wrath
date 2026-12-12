@@ -12,6 +12,8 @@ use serde_json::json;
 use totem_adapter_sdk::TypedSchema;
 use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
+pub use totem_adapter_sdk::schemas::{energy_price, energy_price_schema, EnergyPrice};
+
 /// Canonical schema name for `power@1`.
 pub fn power() -> SchemaName {
     SchemaName::parse("power@1").expect("static schema valid")

@@ -1050,9 +1050,13 @@ prices.
 [energy]
 enabled = true
 currency = "EUR"
-utc_offset_minutes = 60
+# price_source = "/prices/day-ahead"
 default_import_rate = 0.30
 default_export_rate = 0.08
+
+[[energy.bindings]]
+glob = "/meters/grid"
+role = "grid_import"
 
 [[energy.bindings]]
 glob = "/solar/roof/**"
@@ -1062,9 +1066,30 @@ role = "solar"
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `currency` | `"USD"` | Your currency code. |
-| `utc_offset_minutes` | the home's time zone | Your time zone's offset from UTC in minutes, for daily totals. Leave it out to use the home's time zone (`time_zone` under `[daemon]`), at its offset when the hub starts. |
-| `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold. |
+| `utc_offset_minutes` | the home's time zone | A fixed offset in minutes. Leave it out to follow `[daemon] time_zone`, including daylight saving. |
+| `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold when no dated price applies. |
+| `price_source` | none | Exact path of the Thing that publishes your prices. Wildcards are not accepted. |
 | `bindings` | none | Which readings are what: `role` is `grid_import`, `grid_export`, `grid_net`, `solar`, `battery_charge`, `battery_discharge`, `battery_net` or `ev_charger`. |
+
+Totals restart at local midnight, even with no new readings. The hub saves changed totals,
+meter baselines and prices together every 30 seconds in `energy.json` in the data folder.
+After a restart a cumulative meter covers the gap since the last save. Energy spreads each
+increment evenly over the time between readings and counts only today's share. When the same
+meter reports both watts and a counter, the counter takes precedence.
+
+**Dated prices:** A plugin can declare `spot = ["energy_price"]` under `[profiles]`. Its
+`decodeState` can return the following object to publish one `energy_price@1` interval:
+
+```json
+{"energy_price":{"start":"2026-01-15T10:00:00Z","end":"2026-01-15T10:15:00Z",
+ "currency":"EUR","import_price_per_kwh":-0.05,"export_price_per_kwh":0.01}}
+```
+
+Use timestamps with an offset. The start is included and the end is excluded. Give the
+final price including fees and taxes in currency units per kWh, not cents or per MWh.
+Both rates can be negative. Publish non-overlapping intervals before the readings they
+price. Energy keeps up to 512 intervals and uses the configured tariff for gaps or a
+different currency. Later prices do not revise costs already counted.
 
 ### Power estimates
 
