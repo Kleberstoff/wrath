@@ -292,15 +292,18 @@ impl NetworkScan {
             let wired = match row.get("type").and_then(Value::as_str) {
                 Some("WIRED") => true,
                 Some("WIRELESS") => false,
-                Some("VPN" | "TELEPORT") => continue,
-                _ => return Err(NetworkError::InvalidField),
+                _ => continue,
             };
-            let mac = row.get("macAddress").and_then(Value::as_str).ok_or(NetworkError::InvalidMac)?;
+            let Some(mac) = row.get("macAddress").and_then(Value::as_str)
+                .and_then(|text| MacAddress::parse(text).ok())
+            else {
+                continue;
+            };
             self.rows.push(ClientRow {
-                mac: MacAddress::parse(mac)?,
+                mac,
                 wired: Some(wired),
-                hostname: bounded_text(row.get("name"), MAX_HOSTNAME_LEN)?,
-                address: bounded_text(row.get("ipAddress"), MAX_ADDRESS_LEN)?,
+                hostname: bounded_text(row.get("name"), MAX_HOSTNAME_LEN).ok().flatten(),
+                address: bounded_text(row.get("ipAddress"), MAX_ADDRESS_LEN).ok().flatten(),
                 essid: None,
             });
         }
@@ -355,6 +358,27 @@ pub fn parse_client_table(bytes: &[u8]) -> Result<ClientTable, NetworkError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn integration_pagination_counts_skipped_rows_and_keeps_usable_clients() {
+        let mut scan = NetworkScan { site_id: Some(uuid::Uuid::nil()), ..Default::default() };
+        let first = json!({"offset":0,"limit":4,"count":4,"totalCount":5,"data":[
+            {"type":"NEW","macAddress":"001122334455"},
+            {"type":"WIRED"},
+            {"type":"WIRELESS","macAddress":"invalid"},
+            {"type":"WIRED","macAddress":"001122334466","name":"x".repeat(65),"ipAddress":"bad\ntext"}
+        ]});
+        assert_eq!(scan.accept(first.to_string().as_bytes(), "default"), Ok(None));
+        let last = json!({"offset":4,"limit":4,"count":1,"totalCount":5,"data":[
+            {"type":"WIRELESS","macAddress":"aa:bb:cc:dd:ee:ff","name":"phone"}
+        ]});
+        let table = scan.accept(last.to_string().as_bytes(), "default").unwrap().unwrap();
+        assert_eq!(table.len(), 2);
+        let wired = table.get(&MacAddress::parse("001122334466").unwrap()).unwrap();
+        assert_eq!((&wired.hostname, &wired.address), (&None, &None));
+        let phone = table.get(&MacAddress::parse("aabbccddeeff").unwrap()).unwrap();
+        assert_eq!((phone.wired, phone.hostname.as_deref()), (Some(false), Some("phone")));
+    }
 
     #[test]
     fn parses_the_three_accepted_mac_spellings() {
