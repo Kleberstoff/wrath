@@ -765,7 +765,8 @@ is the alternative.
 device's ESPHome configuration under `api: encryption: key`).
 
 **Devices that appear:** everything the device exposes: lights, switches, sensors, binary
-sensors, climate, covers and buttons.
+sensors, climate, covers and buttons. Energy receives power readings in W or kW as watts and
+energy readings in Wh or kWh as kilowatt-hours. The original sensor readings stay available.
 
 ```toml
 [esphome]
