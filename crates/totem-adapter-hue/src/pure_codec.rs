@@ -98,9 +98,8 @@ pub const MAX_NAME_LEN: usize = 128;
 /// bookkeeping without bound. Once this many ids have been given a path, a *new* id is skipped;
 /// an id that already has a remembered path is still mounted.
 pub const MAX_TOTAL_ALLOCATED_PATHS: usize = 16_384;
-/// The CLIP v2 collections read after lights for sensors, buttons, zones and scenes, in the
-/// order the shell fetches them.
-pub const SERVICE_COLLECTIONS: [&str; 8] = [
+/// The CLIP v2 collections read after lights, in the order the shell fetches them.
+pub const SERVICE_COLLECTIONS: [&str; 9] = [
     MOTION_RTYPE,
     CONTACT_RTYPE,
     TEMPERATURE_RTYPE,
@@ -109,6 +108,7 @@ pub const SERVICE_COLLECTIONS: [&str; 8] = [
     BUTTON_RTYPE,
     ZONE_RTYPE,
     SCENE_RTYPE,
+    GROUPED_LIGHT_RTYPE,
 ];
 
 /// Upper bound on how many sensor and button services one device may carry.
@@ -402,9 +402,8 @@ pub enum HueInput {
         /// Raw JSON payload validated with the SDK identify duration helper.
         payload: serde_json::Value,
     },
-    /// Sensor, button and scene resources from
-    /// `GET /clip/v2/resource/{motion,temperature,light_level,device_power,button,contact,scene}`,
-    /// applied after [`HueInput::Discovered`] so their devices and rooms are already known.
+    /// Resources from [`SERVICE_COLLECTIONS`], applied after [`HueInput::Discovered`]
+    /// so their devices and rooms are already known.
     DiscoveredServices {
         /// Resources in bridge order, of any of those types.
         resources: Vec<ClipEventItem>,
@@ -791,6 +790,10 @@ impl HueState {
 
     fn group(&self, kind: GroupKind, id: &str) -> Option<&HueGroup> {
         self.groups.get(&(kind, id.to_string()))
+    }
+
+    fn group_for_grouped_light(&self, id: &str) -> Option<&HueGroup> {
+        self.groups.get(self.grouped_light_to_group.get(id)?)
     }
 
     fn group_mut(&mut self, kind: GroupKind, id: &str) -> Option<&mut HueGroup> {
@@ -1551,6 +1554,22 @@ impl HueState {
                 push_scene_fact(&mut effects, &path, item);
             }
         }
+        // A grouped light can precede its zone in the snapshot.
+        for item in resources
+            .iter()
+            .filter(|item| item.rtype == GROUPED_LIGHT_RTYPE)
+        {
+            if let Some(group) = self.group_for_grouped_light(&item.id) {
+                push_state_facts(
+                    &mut effects,
+                    &group.path,
+                    item.on,
+                    item.dimming,
+                    item.color_temperature,
+                    item.color.as_ref(),
+                );
+            }
+        }
         effects
     }
 
@@ -1817,9 +1836,7 @@ impl HueState {
                                 None
                             }
                             GROUPED_LIGHT_RTYPE => self
-                                .grouped_light_to_group
-                                .get(&item.id)
-                                .and_then(|(kind, group_id)| self.group(*kind, group_id))
+                                .group_for_grouped_light(&item.id)
                                 .map(|group| group.path.clone()),
                             _ => {
                                 self.update_service(&item, &mut effects);
@@ -2509,9 +2526,7 @@ fn plan_color(
         }
         PlannedTarget::GroupGrouped { grouped_light_id } => {
             let group_has_color = state
-                .grouped_light_to_group
-                .get(&grouped_light_id)
-                .and_then(|(kind, group_id)| state.group(*kind, group_id))
+                .group_for_grouped_light(&grouped_light_id)
                 .is_some_and(|group| group.schemas.contains(&HueSchema::Color));
             if !group_has_color {
                 return vec![reject(
@@ -4426,6 +4441,43 @@ mod tests {
         assert_eq!(
             rejection(&room_rejected).map(|(code, _)| code),
             Some(CODE_UNSUPPORTED.to_string())
+        );
+    }
+
+    #[test]
+    fn discovery_publishes_only_reported_group_state_even_when_the_zone_arrives_last() {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![],
+            rooms: vec![room("room-1", "Hall", &[], Some("gl-room"))],
+            lights: vec![],
+        });
+        let effects = reducer.reduce(HueInput::DiscoveredServices {
+            resources: vec![
+                clip_item(serde_json::json!({
+                    "id": "gl-zone", "type": "grouped_light",
+                    "on": {"on": true}, "dimming": {"brightness": 35.0}
+                })),
+                clip_item(serde_json::json!({
+                    "id": "gl-room", "type": "grouped_light", "on": {"on": false}
+                })),
+                clip_item(serde_json::json!({
+                    "id": "zone-1", "type": "zone", "metadata": {"name": "Upstairs"},
+                    "services": [{"rid": "gl-zone", "rtype": "grouped_light"}]
+                })),
+            ],
+        });
+        assert_eq!(
+            facts_at(&effects, "/hue/rooms/hall"),
+            vec![HueFact::Switch(SwitchState { on: false })]
+        );
+        assert_eq!(
+            facts_at(&effects, "/hue/zones/upstairs"),
+            vec![
+                HueFact::Name("Upstairs".to_string()),
+                HueFact::Switch(SwitchState { on: true }),
+                HueFact::Brightness(BrightnessState { level: 0.35 }),
+            ]
         );
     }
 
