@@ -4514,7 +4514,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
- "parking_lot",
  "reqwest",
  "serde",
  "serde_json",

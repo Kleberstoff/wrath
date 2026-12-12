@@ -13,7 +13,6 @@ stacks-on = ["totem-adapter-camera", "totem-adapter-presence"]
 async-trait.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
-parking_lot.workspace = true
 # `reqwest` is used only for its header types on the SDK's hardened HTTP client; the version
 # and feature set are the workspace's, so nothing new enters the lockfile.
 reqwest.workspace = true

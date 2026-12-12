@@ -29,7 +29,6 @@ use totem_adapter_sdk::schemas::CameraEventHistory;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
 use totem_adapter_sdk::totem_core::SchemaName;
@@ -437,10 +436,10 @@ enum StreamEvent {
     Closed,
 }
 
-/// Shared effect state: the pure reducer plus the transport it drives.
+/// Task-owned effect state: the pure reducer plus the transport it drives.
 struct UnifiShell {
     config: UnifiAdapterConfig,
-    reducer: Mutex<UnifiReducer>,
+    reducer: UnifiReducer,
     transport: Arc<dyn UnifiTransport>,
     ready_tx: watch::Sender<bool>,
 }
@@ -454,14 +453,14 @@ impl UnifiShell {
     ) -> Self {
         Self {
             config,
-            reducer: Mutex::new(UnifiReducer::new(policy)),
+            reducer: UnifiReducer::new(policy),
             transport,
             ready_tx,
         }
     }
 
-    fn reduce(&self, input: UnifiInput) -> Vec<UnifiEffect> {
-        self.reducer.lock().reduce(input)
+    fn reduce(&mut self, input: UnifiInput) -> Vec<UnifiEffect> {
+        self.reducer.reduce(input)
     }
 
     fn mark_ready(&self) {
@@ -524,11 +523,11 @@ fn spawn_stream_reader(
 /// mounted later in the same batch; applying mounts first means a fact is never published for a
 /// Thing that does not exist yet.
 ///
-/// No reducer lock is held across any of this. One failed mount is isolated: it is logged, the
+/// One failed mount is isolated: it is logged, the
 /// reducer is told to forget that path so it stops believing the Thing is mounted, and the
 /// rest of the batch still runs.
 async fn apply_effects(
-    shell: &UnifiShell,
+    shell: &mut UnifiShell,
     rt: &AdapterRuntime,
     effects: Vec<UnifiEffect>,
     outbound: &mut Option<mpsc::Sender<Vec<u8>>>,
@@ -561,7 +560,12 @@ async fn apply_effects(
                 ),
             },
             UnifiEffect::HttpGet { request } => {
-                let fetched = rt.track(shell.transport.fetch(&request).await);
+                let fetched = shell.transport.fetch(&request).await;
+                let fetched = if request.purpose == RequestPurpose::NetworkClients || !shell.config.network_enabled {
+                    rt.track(fetched)
+                } else {
+                    fetched
+                };
                 let input = match fetched {
                     Ok(body) => match request.purpose {
                         RequestPurpose::NetworkClients => UnifiInput::NetworkBody {
@@ -622,7 +626,9 @@ async fn apply_effects(
                             kind = ?err.failure_kind(),
                             "unifi updates socket could not be opened"
                         );
-                        rt.not_connected(&err);
+                        if !shell.config.network_enabled {
+                            rt.not_connected(&err);
+                        }
                         *outbound = None;
                         let next = shell.reduce(UnifiInput::ProtectFailure {
                             at_ms: now_ms(),
@@ -632,7 +638,9 @@ async fn apply_effects(
                     }
                     Err(_) => {
                         tracing::warn!("unifi updates socket handshake timed out");
-                        rt.not_connected("the console did not answer in time");
+                        if !shell.config.network_enabled {
+                            rt.not_connected("the console did not answer in time");
+                        }
                         *outbound = None;
                         let next = shell.reduce(UnifiInput::ProtectFailure {
                             at_ms: now_ms(),
@@ -655,7 +663,7 @@ async fn apply_effects(
 }
 
 /// The single task owning the poll timer, the updates socket and the reducer.
-async fn run_io_loop(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()> {
+async fn run_io_loop(rt: AdapterRuntime, mut shell: UnifiShell) -> SdkResult<()> {
     let mut poll = tokio::time::interval(shell.config.poll_interval);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut shutdown = rt.shutdown();
@@ -672,7 +680,7 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()
             }
             _ = poll.tick() => {
                 let effects = shell.reduce(UnifiInput::PollTick { at_ms: now_ms() });
-                if let Err(err) = apply_effects(&shell, &rt, effects, &mut outbound, &inbound_tx).await {
+                if let Err(err) = apply_effects(&mut shell, &rt, effects, &mut outbound, &inbound_tx).await {
                     tracing::warn!(error = %err, "unifi poll step failed");
                 }
             }
@@ -691,7 +699,7 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()
                     }
                 };
                 let effects = shell.reduce(input);
-                if let Err(err) = apply_effects(&shell, &rt, effects, &mut outbound, &inbound_tx).await {
+                if let Err(err) = apply_effects(&mut shell, &rt, effects, &mut outbound, &inbound_tx).await {
                     tracing::warn!(error = %err, "unifi update step failed");
                 }
             }
@@ -701,19 +709,18 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()
 }
 
 /// Startup: start the transport loop, then wait a bounded time for the first Thing.
-async fn run_init(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()> {
+async fn run_init(rt: AdapterRuntime, shell: UnifiShell) -> SdkResult<()> {
     let loop_rt = rt.clone();
-    let loop_shell = Arc::clone(&shell);
+    let mut ready = shell.ready_tx.subscribe();
+    let wait = shell.config.startup_wait;
     tokio::spawn(async move {
         let report_rt = loop_rt.clone();
-        if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
+        if let Err(err) = run_io_loop(loop_rt, shell).await {
             tracing::warn!(error = %err, "The connection to UniFi stopped with an error");
             report_rt.not_connected(&err);
         }
     });
 
-    let mut ready = shell.ready_tx.subscribe();
-    let wait = shell.config.startup_wait;
     let mut shutdown = rt.shutdown();
     tokio::select! {
         _ = tokio::time::timeout(wait, async {
@@ -772,7 +779,6 @@ impl UnifiAdapter {
         let prefix = config.owned_prefix.trim_end_matches('/').to_string();
         let mount_glob = format!("{prefix}/**");
         let (ready_tx, ready_rx) = watch::channel(false);
-        let shell = Arc::new(UnifiShell::new(config.clone(), policy, transport, ready_tx));
 
         let mut builder = AdapterApp::builder(config.adapter_name.clone(), &prefix)?
             .egress_local_only(config.allowed_cidrs.clone())
@@ -787,7 +793,7 @@ impl UnifiAdapter {
 
         let app = builder
             .on_init(move |rt| {
-                let shell = Arc::clone(&shell);
+                let shell = UnifiShell::new(config.clone(), policy.clone(), transport.clone(), ready_tx.clone());
                 async move { run_init(rt, shell).await }
             })
             .build()?;

@@ -655,6 +655,8 @@ pub struct PresenceTrack {
     pub mounted: bool,
     /// Whether the client is currently counted as home.
     pub present: bool,
+    /// Whether this track has emitted an initial state.
+    pub reported: bool,
     /// When the current unbroken run of sightings started.
     pub first_seen_ms: Option<i64>,
     /// When the client was last seen in the client table.
@@ -707,6 +709,7 @@ pub struct UnifiState {
     last_update_id: Option<String>,
     bootstrap_seen: bool,
     bootstrap_pending: bool,
+    protect_refused: bool,
     updates_open: bool,
 }
 
@@ -730,6 +733,7 @@ impl UnifiState {
                     path,
                     mounted: false,
                     present: false,
+                    reported: false,
                     first_seen_ms: None,
                     last_seen_ms: None,
                     wired: None,
@@ -749,6 +753,7 @@ impl UnifiState {
             last_update_id: None,
             bootstrap_seen: false,
             bootstrap_pending: false,
+            protect_refused: false,
             updates_open: false,
         }
     }
@@ -1007,6 +1012,7 @@ fn ensure_people(next: &mut UnifiState, policy: &UnifiPolicy, effects: &mut Vec<
                     path,
                     mounted: false,
                     present: false,
+                    reported: false,
                     first_seen_ms: None,
                     last_seen_ms: None,
                     wired: None,
@@ -1025,7 +1031,7 @@ fn ensure_people(next: &mut UnifiState, policy: &UnifiPolicy, effects: &mut Vec<
     }
 }
 
-fn emit_presence(track: &PresenceTrack, at_ms: i64, effects: &mut Vec<UnifiEffect>) {
+fn emit_presence(track: &mut PresenceTrack, at_ms: i64, effects: &mut Vec<UnifiEffect>) {
     let state = if track.present { "home" } else { "away" };
     if !is_valid_presence_state(state) {
         return;
@@ -1033,6 +1039,7 @@ fn emit_presence(track: &PresenceTrack, at_ms: i64, effects: &mut Vec<UnifiEffec
     let Some(updated_at) = timestamp(at_ms) else {
         return;
     };
+    track.reported = true;
     let age_ms = track
         .last_seen_ms
         .map(|last| at_ms.saturating_sub(last))
@@ -1072,23 +1079,13 @@ fn evaluate_presence(
     next: &mut UnifiState,
     policy: &UnifiPolicy,
     at_ms: i64,
-    table: Option<&ClientTable>,
+    table: &ClientTable,
     effects: &mut Vec<UnifiEffect>,
 ) {
     ensure_people(next, policy, effects);
 
-    // Without a fresh table, leave evaluation would turn an outage into a false "away".
-    if table.is_none() && next.console_available != Some(true) {
-        return;
-    }
-
-    let slugs: Vec<String> = next.people.keys().cloned().collect();
-    for slug in slugs {
-        let Some(track) = next.people.get_mut(&slug) else {
-            continue;
-        };
-        let row = table.and_then(|table| table.get(&track.mac));
-        match row {
+    for track in next.people.values_mut() {
+        match table.get(&track.mac) {
             Some(row) => {
                 track.last_seen_ms = Some(at_ms);
                 track.wired = row.wired;
@@ -1111,6 +1108,9 @@ fn evaluate_presence(
                     }
                 } else {
                     track.first_seen_ms = None;
+                    if !track.reported {
+                        emit_presence(track, at_ms, effects);
+                    }
                 }
             }
         }
@@ -1511,6 +1511,7 @@ fn plan_poll(next: &mut UnifiState, policy: &UnifiPolicy, effects: &mut Vec<Unif
         }
     }
     if policy.protect_enabled
+        && !next.protect_refused
         && !next.updates_open
         && !next.bootstrap_seen
         && !next.bootstrap_pending
@@ -1548,9 +1549,9 @@ pub fn reduce(
     let mut effects = Vec::new();
 
     match input {
-        UnifiInput::PollTick { at_ms } => {
+        UnifiInput::PollTick { .. } => {
             plan_poll(&mut next, policy, &mut effects);
-            evaluate_presence(&mut next, policy, at_ms, None, &mut effects);
+            ensure_people(&mut next, policy, &mut effects);
         }
         UnifiInput::NetworkBody { body, at_ms } => {
             if body.len() > MAX_BODY_BYTES {
@@ -1559,7 +1560,7 @@ pub fn reduce(
                 match parse_client_table(&body) {
                     Ok(table) => {
                         console_ok(&mut next, &mut effects);
-                        evaluate_presence(&mut next, policy, at_ms, Some(&table), &mut effects);
+                        evaluate_presence(&mut next, policy, at_ms, &table, &mut effects);
                     }
                     Err(_) => console_failed(&mut next, FailureKind::Payload, &mut effects),
                 }
@@ -1587,7 +1588,11 @@ pub fn reduce(
         }
         UnifiInput::ProtectFailure { kind, .. } => {
             next.bootstrap_pending = false;
-            console_failed(&mut next, kind, &mut effects);
+            if policy.network_enabled {
+                next.protect_refused = kind == FailureKind::Unauthorized;
+            } else {
+                console_failed(&mut next, kind, &mut effects);
+            }
         }
         UnifiInput::ProtectPacket { bytes, at_ms } => {
             apply_packet(&mut next, policy, &bytes, at_ms, &mut effects);

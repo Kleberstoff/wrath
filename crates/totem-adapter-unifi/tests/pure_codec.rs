@@ -538,6 +538,7 @@ fn presence_uses_join_and_leave_hysteresis() {
         at_ms: 1_000,
     });
     assert!(!first.iter().any(is_presence_fact));
+    reducer.reduce(UnifiInput::PollTick { at_ms: 5_999 });
     let confirmed = reducer.reduce(UnifiInput::NetworkBody {
         body: client_body("aa:bb:cc:dd:ee:ff"),
         at_ms: 6_000,
@@ -548,20 +549,43 @@ fn presence_uses_join_and_leave_hysteresis() {
         .expect("a home fact");
     assert_eq!(state, "home");
 
+    let tick = reducer.reduce(UnifiInput::PollTick { at_ms: 66_000 });
+    assert!(!tick.iter().any(is_presence_fact));
+    reducer.reduce(UnifiInput::NetworkFailure { at_ms: 66_001, kind: FailureKind::Timeout });
+    let recovery = reducer.reduce(UnifiInput::NetworkBody {
+        body: client_body("aa:bb:cc:dd:ee:ff"),
+        at_ms: 67_000,
+    });
+    assert!(!recovery.iter().any(is_presence_fact));
+
     // The client disappears; the leave window is 60s by default.
     let early = reducer.reduce(UnifiInput::NetworkBody {
         body: client_body("11:22:33:44:55:66"),
-        at_ms: 30_000,
+        at_ms: 90_000,
     });
     assert!(!early.iter().any(is_presence_fact));
     let late = reducer.reduce(UnifiInput::NetworkBody {
         body: client_body("11:22:33:44:55:66"),
-        at_ms: 70_000,
+        at_ms: 130_000,
     });
     assert_eq!(
         late.iter().find_map(presence_state),
         Some("away".to_string())
     );
+}
+
+#[test]
+fn absence_needs_a_table_and_protect_refusal_does_not_break_network() {
+    let mut reducer = UnifiReducer::new(policy());
+    let empty = |at_ms| UnifiInput::NetworkBody { at_ms, body: br#"{"data":[]}"#.to_vec() };
+    assert!(!reducer.reduce(UnifiInput::PollTick { at_ms: 0 }).iter().any(is_presence_fact));
+    assert_eq!(reducer.reduce(empty(1)).iter().find_map(presence_state).as_deref(), Some("away"));
+    assert!(!reducer.reduce(empty(2)).iter().any(is_presence_fact));
+    reducer.reduce(UnifiInput::ProtectFailure { at_ms: 3, kind: FailureKind::Unauthorized });
+    assert_eq!(reducer.state().console_failures(), 0);
+    let tick = reducer.reduce(UnifiInput::PollTick { at_ms: 4 });
+    assert!(!tick.iter().any(|e| matches!(e, UnifiEffect::HttpGet { request } if request.purpose == RequestPurpose::ProtectBootstrap)));
+    assert_eq!(reducer.reduce(UnifiInput::NetworkBody { at_ms: 5, body: client_body("aa:bb:cc:dd:ee:ff") }).iter().find_map(presence_state).as_deref(), Some("home"));
 }
 
 fn is_presence_fact(effect: &UnifiEffect) -> bool {
