@@ -488,6 +488,10 @@ impl EngineCore {
             self.order.push(device.slug.clone());
             self.devices.insert(device.slug.clone(), Entry::new(device));
         }
+        // Poll restored devices before discovery so state doesn't wait a full interval.
+        if self.tick == 0 && !events.is_empty() {
+            self.next_discovery = 2;
+        }
         events
     }
 
