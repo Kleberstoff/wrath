@@ -265,7 +265,7 @@ pub struct RunningDaemon {
     pub(crate) admin: std::sync::Weak<crate::admin::HubIntegrationAdmin>,
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
-    _hub_lock: std::fs::File,
+    hub_lock: std::fs::File,
     /// Signals `watch_soft_parts` to stop before intentional supervisor teardown.
     hub_parts_stop_tx: watch::Sender<bool>,
     /// Watches activity history, routines and the clock; stopped cleanly in `shutdown`.
@@ -503,7 +503,10 @@ impl RunningDaemon {
             .err()
             .map(DaemonError::from);
         let flushed = self.error_log_store.flush().await;
-        if let Some(err) = first_err.or(rooms_err).or(checkpoint_err) {
+        // A concurrent fork can keep the open file description alive until exec.
+        // Release ownership explicitly once all shutdown writes have finished.
+        let unlock_err = self.hub_lock.unlock().err().map(DaemonError::from);
+        if let Some(err) = first_err.or(rooms_err).or(checkpoint_err).or(unlock_err) {
             return Err(err);
         }
         flushed.map_err(|err| DaemonError::Io(std::io::Error::other(err)))
@@ -2016,7 +2019,7 @@ impl DaemonRuntime {
             _mdns_bridge: mdns_bridge,
             esphome_discovered_nodes,
             error_log_store,
-            _hub_lock: hub_lock,
+            hub_lock,
         })
     }
 }
@@ -7909,6 +7912,28 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_releases_hub_lock_even_with_an_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DaemonConfig::from_toml_str_with_env(
+            &format!(
+                "[daemon]\nbus_id = \"lock-test\"\nbind_addr = \"127.0.0.1:0\"\ndata_dir = '{}'\n",
+                dir.path().display()
+            ),
+            |_| None,
+        )
+        .unwrap();
+        let daemon = DaemonRuntime::start(config).await.unwrap();
+        // Model another thread spawning a child between fork and close-on-exec.
+        let inherited = daemon.hub_lock.try_clone().unwrap();
+        assert!(hub_is_running(dir.path()));
+        daemon.shutdown().await.unwrap();
+        let _next = acquire_hub_lock(dir.path()).expect("immediate restart");
+        drop(inherited);
+        assert!(hub_is_running(dir.path()));
+    }
 
     #[tokio::test]
     async fn mqtt_meter_inherits_broker_auth_and_tls_but_has_its_own_client_id() {
