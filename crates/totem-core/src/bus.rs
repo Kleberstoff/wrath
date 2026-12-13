@@ -56,6 +56,14 @@ pub use crate::kernel::{
     MAX_PENDING_ASKS_PER_PRINCIPAL, MAX_PENDING_REQUESTS_PER_PRINCIPAL, MAX_REQUEST_DEADLINE_MS,
 };
 
+pub(crate) enum RequestMode<'a> {
+    Direct,
+    ForCaller,
+    Approval(String, &'a crate::StreamCapabilityToken),
+    Compare(StateRevision),
+    Restore { expected: StateRevision, expires_at_ms: u64 },
+}
+
 #[derive(Debug)]
 enum AskOutcome {
     Approved,
@@ -473,15 +481,18 @@ impl EventBus {
         self.changes.read().safety.revision(id)
     }
 
-    pub(crate) fn undo_handle(&self, token: &crate::StreamCapabilityToken, request: EventId) -> Option<crate::safety::UndoHandle> {
-        self.changes.read().safety.snapshot(&token.principal, request, self.rate_now_ns()/1_000_000)
-            .filter(|s| token.allows_event(s.expected_post.thing_id, &s.path, &s.schema))
-            .map(|s| s.handle)
+    pub(crate) fn receipt(&self, token: &crate::StreamCapabilityToken, request: EventId)
+        -> Option<crate::safety::ChangeReceipt> {
+        self.changes.write().safety.receipt(token, request, self.rate_now_ns()/1_000_000, Utc::now().timestamp_millis())
     }
 
-    pub(crate) fn take_snapshot(&self, token: &crate::StreamCapabilityToken, handle: crate::safety::UndoHandle) -> Option<crate::safety::StateSnapshot> {
-        self.changes.write().safety.take_snapshot(&token.principal, handle, self.rate_now_ns()/1_000_000,
-            |s| token.allows_event(s.expected_post.thing_id, &s.path, &s.schema))
+    pub(crate) fn take_snapshot(&self, token: &crate::StreamCapabilityToken, handle: crate::safety::UndoHandle)
+        -> Option<Vec<crate::safety::StateSnapshot>> {
+        self.changes.write().safety.take_snapshot(token, handle, self.rate_now_ns()/1_000_000)
+    }
+
+    pub(crate) fn confirmed_revision(&self, principal: &PrincipalId, request: EventId) -> Option<StateRevision> {
+        self.changes.read().safety.snapshot(principal, request, self.rate_now_ns()/1_000_000).map(|p|p.expected_post)
     }
 
     /// Current nanosecond reading on the pure rate limiter's monotonic scale.
@@ -899,7 +910,7 @@ impl EventBus {
     /// Submits a correlated `Request` event and awaits the owning adapter's `Response`
     /// or a synthetic bus `Rejection` (`NoRoute | Denied | Timeout | LoopDetected | RateLimited`).
     pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
-        self.submit_request(event, false, None, None).await.map(|result| result.outcome)
+        self.submit_request(event, RequestMode::Direct).await.map(|result| result.outcome)
     }
 
     /// Submits a request that its emitter, a part of the hub the host trusts with it, sends
@@ -908,7 +919,7 @@ impl EventBus {
     /// grants, rule for Critical Things, rate limits, mark and approvals), and the emitter's
     /// own grants must allow it too. See decision 0008 and [`kernel::caller_to_act_for`].
     pub async fn request_for_caller(&self, event: Event) -> Result<Event, CoreError> {
-        self.submit_request(event, true, None, None).await.map(|result| result.outcome)
+        self.submit_request(event, RequestMode::ForCaller).await.map(|result| result.outcome)
     }
 
     /// Preview a fresh request. Unlike submission this never reserves a correlation,
@@ -972,7 +983,7 @@ impl EventBus {
                 }
             }
             ActionGate::Ask { ttl_ms, .. } => {
-                let candidate = kernel::build_ask_payload(Uuid::nil(), &event, correlation, now, ttl_ms, "");
+                let candidate = kernel::build_ask_payload(Uuid::nil(), &event, correlation, now, ttl_ms, "", false);
                 let pending = self.pending_asks.read();
                 if kernel::same_change_waiting(pending.values().map(|entry| &entry.ask), &candidate) {
                     return Err(CoreError::Denied(kernel::ALREADY_WAITING_FOR_APPROVAL.into()));
@@ -1121,8 +1132,20 @@ impl EventBus {
         (candidate_routes, candidate_decisions, handler_responders)
     }
 
-    pub(crate) async fn submit_request(&self, mut event: Event, for_caller: bool,
-        approval_reason: Option<String>, expected: Option<StateRevision>) -> Result<Submission, CoreError> {
+    pub(crate) async fn submit_request(&self, mut event: Event, mode: RequestMode<'_>) -> Result<Submission, CoreError> {
+        let for_caller = matches!(mode, RequestMode::ForCaller);
+        let mut expected = match mode {
+            RequestMode::Compare(revision) | RequestMode::Restore { expected:revision, .. } => Some(revision),
+            _ => None,
+        };
+        let restore_deadline = match mode {
+            RequestMode::Restore { expires_at_ms, .. } => Some(expires_at_ms),
+            _ => None,
+        };
+        let approval = match mode {
+            RequestMode::Approval(reason, token) => Some((reason, token)),
+            _ => None,
+        };
         let request_schema = self.schemas.get_arc(&event.schema);
         let request_resolved = self.paths.resolve(&event.path);
         let schema_desc = kernel::validate_request_shape(&mut event, request_schema, request_resolved)?;
@@ -1159,7 +1182,9 @@ impl EventBus {
                 Err(other) => return Ok(self.emit_synthetic_rejection(&event, correlation_id,
                     RejectionReason::Denied { detail: other.to_string() })),
             };
-        match plan.admission(approval_reason.is_some()) {
+        // Undo can never create an approval, even if the grant changed.
+        match plan.admission(approval.is_some()) {
+            Ok(true) if restore_deadline.is_some() => return Err(CoreError::Denied("Undo requires a direct grant".into())),
             Ok(false) => {}
             Err(refusal) => {
                 let rejection = match decision {
@@ -1171,7 +1196,8 @@ impl EventBus {
                 return Ok(result);
             }
             Ok(true) => {
-                let reason = approval_reason.unwrap_or_else(|| match decision {
+                let (reason, token) = approval.unzip();
+                let reason = reason.unwrap_or_else(|| match decision {
                     GrantDecision::Ask { reason, .. } => reason.to_string(),
                     _ => "The owner must approve this protected change.".to_string(),
                 });
@@ -1183,6 +1209,7 @@ impl EventBus {
                     now,
                     deadline_ms,
                     &reason,
+                    token.is_some(),
                 );
 
                 let (ask_tx, ask_rx) = oneshot::channel();
@@ -1227,6 +1254,10 @@ impl EventBus {
                 let remaining = total_deadline.saturating_sub(start.elapsed());
                 match tokio::time::timeout(remaining, ask_rx).await {
                     Ok(Ok(AskOutcome::Approved)) => {
+                        if let Some(token) = token {
+                            self.grants.verify_stream_token_for(token, event.thing_id, &event.path, &event.schema)?;
+                            expected = Some(plan.revision);
+                        }
                         // M5: Re-verify path binding AND re-evaluate grants after Ask approval.
                         // The emitter's class is re-read here, so the re-check sees the live
                         // registration rather than a pre-wait snapshot.
@@ -1348,10 +1379,12 @@ impl EventBus {
             }, &event);
             let approved = matches!(plan.gate, ActionGate::Ask { .. }).then_some(plan.hazard);
             let result = match live.readmit(approved) {
+                _ if restore_deadline.is_some_and(|deadline| live.now_ms >= deadline) => Err(PolicyRefusal::GrantDenied),
                 Err(refusal) => Err(refusal),
                 _ if self.paths.resolve(&event.path) != Some(event.thing_id) => Err(PolicyRefusal::RevisionConflict),
                 _ => {
-                    ledger.dispatch(&event, &retained, &live, Uuid::now_v7)?;
+                    ledger.dispatch(&event, &retained, &live, &charged_to,
+                        self.grants.current_epoch(&event.emitter), Uuid::now_v7)?;
                     drop(retained);
 
                     // Record causality/provenance for the request so responses and downstream hops inherit it.
@@ -1452,6 +1485,7 @@ impl EventBus {
             ApprovalInputs {
                 approver,
                 approver_kind,
+                approver_role: self.grants.household_role(approver),
                 approver_class: kernel::principal_subscriber_class(approver_class),
                 caused_by,
                 parent,

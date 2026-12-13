@@ -2,7 +2,7 @@
 //!
 //! Exercises:
 //! - `initialize` and `server/discover` (2026-07-28) capability negotiation
-//! - `events/list` returning all 7 push event types with strict OpenCode-compatible schemas
+//! - `events/list` returning all 9 push event types with strict OpenCode-compatible schemas
 //! - `events/stream` filtering (`device.changed`, `button.pressed`, `motion.detected`,
 //!   `approval.requested`, `approval.resolved`, `routine.ran`, `integration.status`)
 //! - `notifications/cancelled` stopping delivery cleanly
@@ -35,6 +35,8 @@ use totem_server::ServerAdapter;
 mod layout;
 #[path = "mcp_events_e2e/reconnect.rs"]
 mod reconnect;
+#[path = "mcp_events_e2e/replay.rs"]
+mod replay;
 use reconnect::{check_reconnect, Interruption};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -314,7 +316,7 @@ async fn initialize_and_discover_advertise_events_and_resource_subscriptions() {
             .ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "events/list", "params": {} }))
             .await;
         let events = listed["result"]["events"].as_array().expect("events array");
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 9);
         let names: Vec<&str> = events.iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, EVENT_TYPE_NAMES);
         for ev in events {
@@ -388,7 +390,13 @@ async fn initialize_and_discover_advertise_events_and_resource_subscriptions() {
             }))
             .await;
         assert_eq!(listed["result"]["resultType"], "complete");
-        assert_eq!(listed["result"]["events"].as_array().unwrap().len(), 7);
+        assert_eq!(listed["result"]["events"].as_array().unwrap().len(), 9);
+        let catalog = session.ask(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await;
+        assert_eq!(catalog["result"]["resultType"],"complete");
+        assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(),13);
+        let bytes = serde_json::to_vec(&catalog).unwrap().len();
+        eprintln!("Modern catalog: {bytes} bytes ({} estimated tokens)",bytes.div_ceil(4));
+        assert!(bytes.div_ceil(4) < 1300);
 
         session.finish().await;
     }
@@ -441,7 +449,8 @@ async fn device_changed_filters_correctly_and_stops_on_cancel() {
     assert_eq!(ev["params"]["name"], "device.changed");
     assert!(ev["params"]["eventId"].is_string());
     assert!(ev["params"]["timestamp"].is_string());
-    assert_eq!(ev["params"]["cursor"], Value::Null);
+    assert!(ev["params"]["cursor"].is_string());
+    assert_ne!(ev["params"]["cursor"], active["params"]["cursor"]);
     assert_eq!(ev["params"]["data"]["path"], "/home/kitchen/lamp");
     assert_eq!(ev["params"]["data"]["device"], "Kitchen Lamp");
     assert_eq!(ev["params"]["data"]["schema"], "switch@1");
@@ -718,6 +727,23 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
     assert_eq!(ev["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 23);
     assert_eq!(ev["params"]["data"]["routine"], "Evening Lights");
     assert_eq!(ev["params"]["data"]["outcome"], "ran");
+
+    assert_eq!(ev["params"]["data"]["mode"], "active");
+    hub.emit_fact(flow_thing, "/adapters/flow", "routine.run@1", json!({
+        "routine_id":"shadow-evening", "routine_name":"Evening Lights",
+        "mode":"shadow", "outcome":"ran", "summary":"Shadow match. No changes were sent.",
+        "at":"2026-12-08T19:00:01Z"
+    }));
+    let shadow = session.wait_for("shadow routine", |m| {
+        m["method"] == "notifications/events/event" && m["params"]["name"] == "routine.ran"
+    }).await;
+    assert_eq!(shadow["params"]["data"]["mode"], "shadow");
+
+    let resume = replay::open(&mut session, 29, json!({"name":"routine.ran","cursor":ev["params"]["cursor"],"arguments":{"routine":"shadow-evening"}})).await;
+    assert_eq!(resume["replayed"], 1);
+    let replayed = replay::next(&mut session, 29).await;
+    assert_eq!(replayed["data"], shadow["params"]["data"]);
+    assert_eq!(replayed["cursor"], shadow["params"]["cursor"]);
 
     // 3. Trigger integration.status
     hub.emit_fact(
@@ -1026,7 +1052,8 @@ async fn quiet_stream_emits_periodic_heartbeat() {
         .wait_for("heartbeat", |m| m["method"] == "notifications/events/heartbeat")
         .await;
     assert_eq!(hb["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 33);
-    assert_eq!(hb["params"]["cursor"], Value::Null);
+    assert!(hb["params"]["cursor"].is_string());
+    assert_eq!(hb["params"]["cursor"], active["params"]["cursor"]);
 
     session.finish().await;
     hub.shutdown().await;

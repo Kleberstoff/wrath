@@ -285,6 +285,19 @@ async fn retained_reports_rebuild_only_the_subject_and_preserve_health() {
         json!({"subject_path":path, "subject_thing_id":plug.to_string(), "state":"stale"}),
     );
     updates(&mut session, &wanted).await;
+    let digest = tool(&mut session, 16, "home_health", json!({})).await;
+    assert_eq!(
+        digest["issues"]["stale_readings"][0]["id"],
+        json!(plug.id),
+        "{digest}"
+    );
+    assert_eq!(digest["issues"]["low_battery"][0]["id"], json!(plug.id));
+    assert_eq!(digest["issue_count"], 1);
+    assert_eq!(digest["overall"], "degraded");
+    assert_eq!(
+        digest,
+        tool(&mut session, 17, "home_status", json!({})).await
+    );
     for (schema, payload) in [
         ("power@1", json!({})),
         ("battery@1", json!({"level":90})),
@@ -311,6 +324,151 @@ async fn retained_reports_rebuild_only_the_subject_and_preserve_health() {
         "unrelated subject: {:?}",
         session.buffered
     );
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn authoring_resource_is_the_typed_flow_contract_over_stdio() {
+    let hub = TestHub::start().await;
+    let mut session = Session::start(McpServer::new(&hub.url, &hub.agent_token));
+    let list = session
+        .ask(json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}))
+        .await;
+    let resources = list["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 7);
+    for resource in [
+        "home/status",
+        "home/devices",
+        "home/routines",
+        "home/scenes",
+        "home/approvals",
+        "home/access",
+        "spec/flow-v1",
+    ] {
+        assert!(resources
+            .iter()
+            .any(|r| r["uri"] == format!("totem://{resource}")));
+    }
+    let uri = "totem://spec/flow-v1";
+    let response = session
+        .ask(json!({"jsonrpc":"2.0","id":2,"method":"resources/read",
+        "params":{"uri":uri}}))
+        .await;
+    let content = &response["result"]["contents"][0];
+    assert_eq!(content["uri"], uri, "{response}");
+    let contract: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
+    let schema = &contract["schema"];
+    assert!(schema["properties"]["trigger_route"].is_object());
+    assert!(schema["properties"]["emit_actions"].is_object());
+    fn check_refs(schema: &Value, node: &Value) {
+        if let Some(reference) = node["$ref"].as_str() {
+            assert!(
+                schema
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .is_some(),
+                "{reference}"
+            );
+        }
+        match node {
+            Value::Array(a) => a.iter().for_each(|v| check_refs(schema, v)),
+            Value::Object(m) => m.values().for_each(|v| check_refs(schema, v)),
+            _ => {}
+        }
+    }
+    check_refs(schema, schema);
+    assert_eq!(schema["required"], json!(["id", "trigger_route"]));
+    let examples = contract["examples"].as_array().unwrap();
+    assert_eq!(examples.len(), 5);
+    for example in examples {
+        let spec: totem_adapter_flow::FlowSpec = serde_json::from_value(example.clone()).unwrap();
+        spec.validate().unwrap();
+    }
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn status_resource_counts_offline_subjects_and_omits_integration_errors() {
+    let hub = TestHub::start().await;
+    let path = "/home/den/lamp";
+    let lamp = hub
+        .bus
+        .paths()
+        .register_owned(
+            p(path),
+            vec![schema("switch@1")],
+            vec![],
+            hub.adapter.clone(),
+        )
+        .unwrap();
+    hub.emit_fact(lamp, path, "switch@1", json!({"on":true}));
+    let diagnostics = "/adapters/diagnostics/health";
+    let health = schema("device.health@1");
+    hub.bus
+        .schemas()
+        .register(Schema::new(health.clone(), json!({})))
+        .unwrap();
+    let monitor = hub
+        .bus
+        .paths()
+        .register(p(diagnostics), vec![health], vec![])
+        .unwrap();
+    let board = "/system/integrations/sim-home";
+    let service = hub
+        .bus
+        .paths()
+        .register(p(board), vec![schema("integration.status@1")], vec![])
+        .unwrap();
+    let mut session = Session::start(McpServer::new(&hub.url, &hub.agent_token));
+    let uri = "totem://home/status";
+    let sub = session
+        .ask(json!({"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":uri}}))
+        .await;
+    assert_eq!(sub["result"], json!({}));
+    let _ = tool(&mut session, 2, "get_device", json!({"device":lamp.id})).await;
+    for (liveness, state, count, overall) in [
+        ("offline", "retrying", 1, "attention_required"),
+        ("online", "running", 0, "healthy"),
+    ] {
+        hub.emit_fact(
+            service,
+            board,
+            "integration.status@1",
+            json!({
+                "id":"sim-home","name":"Test bridge","state":state,"since_ms":123,
+                "message":"Private endpoint 192.0.2.10","retry_at_ms":456
+            }),
+        );
+        updates(&mut session, &[uri]).await;
+        hub.emit_fact(monitor,diagnostics,"device.health@1",json!({
+            "subject_path":path,"subject_thing_id":lamp.to_string(),"state":liveness,
+            "last_seen":"2026-12-01T00:00:00Z","missed_intervals":count,"last_schema":"private@1"
+        }));
+        updates(&mut session, &[uri]).await;
+        let response = session
+            .ask(json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":uri}}))
+            .await;
+        let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+        let digest: Value = serde_json::from_str(text).unwrap();
+        assert!(!text.contains("192.0.2.10") && !text.contains("private@1"));
+        assert_eq!(digest["overall"], overall, "{digest}");
+        assert_eq!(digest["integrations"][0]["state"], state);
+        assert_eq!(
+            digest["integrations"][0]["offline_devices"], count,
+            "{digest}"
+        );
+        assert_eq!(digest["rooms"][0]["offline_count"], count);
+        assert_eq!(digest["issue_count"], count);
+        let offline = tool(&mut session, 4, "list_devices", json!({"available":false})).await;
+        assert_eq!(offline["total_matched"], count);
+        if count > 0 {
+            let issue = &digest["issues"]["offline_devices"][0];
+            assert_eq!(issue["integration"], "sim-home");
+            assert_eq!(issue["last_seen"], "2026-12-01T00:00:00Z");
+            assert_eq!(issue["missed_intervals"], count);
+        }
+    }
     session.finish().await;
     hub.shutdown().await;
 }

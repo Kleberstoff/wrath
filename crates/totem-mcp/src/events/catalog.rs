@@ -9,6 +9,8 @@ pub const EVENT_TYPE_NAMES: &[&str] = &[
     "approval.resolved",
     "routine.ran",
     "integration.status",
+    "health.alert",
+    "override.changed",
 ];
 
 /// Returns the static `events/list` payload (`{ "events": [...] }`).
@@ -29,6 +31,25 @@ pub fn event_types_list() -> Value {
         "description": "Filter by room name."
     });
 
+    let notice = |name: &str, description: &str, extra: Value| {
+        let mut fields = json!({
+            "event_id": {"type":"string"}, "timestamp": {"type":"string"},
+            "path": {"type":"string"}, "device": {"type":"string"}, "room": nullable_string
+        });
+        fields.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let required: Vec<_> = fields.as_object().unwrap().keys().collect();
+        json!({
+            "name": name, "description": description, "delivery": ["push"],
+            "inputSchema": {
+                "type":"object", "properties":{"device":device_filter,"room":room_filter},
+                "additionalProperties":false
+            },
+            "payloadSchema": {
+                "type":"object", "properties":fields, "required":required,
+                "additionalProperties":false
+            }
+        })
+    };
     json!({
         "events": [
             {
@@ -204,10 +225,11 @@ pub fn event_types_list() -> Value {
                         "timestamp": { "type": "string" },
                         "path": { "type": "string" },
                         "routine": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["active", "shadow"] },
                         "outcome": { "type": "string" },
                         "summary": { "type": "string" }
                     },
-                    "required": ["event_id", "timestamp", "path", "routine", "outcome", "summary"],
+                    "required": ["event_id", "timestamp", "path", "routine", "mode", "outcome", "summary"],
                     "additionalProperties": false
                 }
             },
@@ -238,12 +260,19 @@ pub fn event_types_list() -> Value {
                     "required": ["event_id", "timestamp", "integration", "name", "state", "message"],
                     "additionalProperties": false
                 }
-            }
+            },
+            notice("health.alert", "A device went offline, dropped below 15% battery or reported frequent route changes.", json!({
+                "issue":{"type":"string","enum":["offline","low_battery","route_flaps"]}
+            })),
+            notice("override.changed", "The hub confirmed a physical control override or its expiry.", json!({
+                "state":{"type":"string","enum":["acquired","expired"]},
+                "expires_at_ms":{"type":"integer","minimum":0}
+            }))
         ]
     })
 }
 
-/// Validated subscription filter for one of the 7 SEP-3415 event types.
+/// Validated subscription filter for a SEP-3415 event type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventFilter {
     DeviceChanged {
@@ -251,6 +280,14 @@ pub enum EventFilter {
         room: Option<String>,
         kind: Option<String>,
         schema: Option<String>,
+    },
+    HealthAlert {
+        device: Option<String>,
+        room: Option<String>,
+    },
+    OverrideChanged {
+        device: Option<String>,
+        room: Option<String>,
     },
     ButtonPressed {
         device: Option<String>,
@@ -278,6 +315,8 @@ impl EventFilter {
     pub fn event_name(&self) -> &'static str {
         match self {
             Self::DeviceChanged { .. } => "device.changed",
+            Self::HealthAlert { .. } => "health.alert",
+            Self::OverrideChanged { .. } => "override.changed",
             Self::ButtonPressed { .. } => "button.pressed",
             Self::MotionDetected { .. } => "motion.detected",
             Self::ApprovalRequested { .. } => "approval.requested",
@@ -292,8 +331,8 @@ impl EventFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventStreamRequest {
     pub filter: EventFilter,
-    /// True when the caller supplied a non-null `cursor` that cannot be replayed on a live stream.
-    pub requested_resume: bool,
+    pub cursor: Option<String>,
+    pub max_age_ms: Option<u64>,
 }
 
 /// Parses and validates `events/stream` request params.
@@ -330,13 +369,13 @@ pub fn parse_event_stream_params(
         ));
     }
 
-    let requested_resume = match obj.get("cursor") {
-        None | Some(Value::Null) => false,
+    let cursor = match obj.get("cursor") {
+        None | Some(Value::Null) => None,
         Some(Value::String(cursor)) => {
             if cursor.chars().count() > MAX_CURSOR_CHARS || cursor.chars().any(char::is_control) {
                 return Err(invalid("The cursor must be short plain text.".to_owned()));
             }
-            !cursor.is_empty()
+            (!cursor.is_empty()).then(|| cursor.clone())
         }
         Some(_) => return Err(invalid("The cursor must be text or null.".to_owned())),
     };
@@ -362,7 +401,8 @@ pub fn parse_event_stream_params(
     let filter = parse_event_filter(name, &args_map)?;
     Ok(EventStreamRequest {
         filter,
-        requested_resume,
+        cursor,
+        max_age_ms: obj.get("maxAgeMs").and_then(Value::as_u64),
     })
 }
 
@@ -372,7 +412,7 @@ fn parse_event_filter(
 ) -> Result<EventFilter, (i32, String)> {
     let allowed: &[&str] = match name {
         "device.changed" => &["device", "room", "kind", "schema"],
-        "button.pressed" | "motion.detected" => &["device", "room"],
+        "button.pressed" | "motion.detected" | "health.alert" | "override.changed" => &["device", "room"],
         "approval.requested" | "approval.resolved" => &["device"],
         "routine.ran" => &["routine"],
         "integration.status" => &["integration"],
@@ -437,6 +477,14 @@ fn parse_event_filter(
             kind: opt_str("kind")?,
             schema: opt_str("schema")?,
         }),
+        "health.alert" => Ok(EventFilter::HealthAlert {
+            device: opt_str("device")?,
+            room: opt_str("room")?,
+        }),
+        "override.changed" => Ok(EventFilter::OverrideChanged {
+            device: opt_str("device")?,
+            room: opt_str("room")?,
+        }),
         "button.pressed" => Ok(EventFilter::ButtonPressed {
             device: opt_str("device")?,
             room: opt_str("room")?,
@@ -468,6 +516,7 @@ pub enum ResourceUri {
     Directory,
     HomeApprovals,
     HomeRoutines,
+    FlowSpec,
     Scenes,
     Access,
     Room(String),
@@ -493,6 +542,7 @@ impl ResourceUri {
             "totem://home/scenes" => Ok(Self::Scenes),
             "totem://home/approvals" => Ok(Self::HomeApprovals),
             "totem://home/routines" => Ok(Self::HomeRoutines),
+            "totem://spec/flow-v1" => Ok(Self::FlowSpec),
             "totem://home/access" => Ok(Self::Access),
             "totem://devices" => Ok(Self::Devices),
             "totem://rooms" => Ok(Self::Rooms),
@@ -541,6 +591,7 @@ impl ResourceUri {
             Self::HomeRoutines => "totem://home/routines".into(),
             Self::Scenes => "totem://home/scenes".into(),
             Self::HomeApprovals => "totem://home/approvals".into(),
+            Self::FlowSpec => "totem://spec/flow-v1".into(),
             Self::Access => "totem://home/access".into(),
             Self::Room(name) => format!("totem://room/{name}"),
             Self::Routine(id) => format!("totem://routine/{id}"),

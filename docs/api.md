@@ -129,6 +129,46 @@ identity and grant epoch. A grant revocation ends access; reconnect with a new t
    optional `dry_run` and `caused_by`. A preview asks the routines engine to plan the
    stored settings with the activator's permissions. A live result names settings left
    out and why. `list_routines` shows which routines are enabled.
+6. `list_routines` also accepts `lifecycle` (`active`, `paused`, `shadow` or
+   `pending_approval`). Pass a returned id to `get_routine` to inspect the definition.
+   `simulate_routine` takes a `routine` id or `spec` and a `window` of `24h` or `7d`
+   (default). For a synthetic run, provide `synthetic_events` as event envelopes
+   and optionally `initial_states` as `{path,schema,payload}` entries. The newest
+   synthetic event ends that window. Otherwise the recorder supplies events and
+   pre-window state. Reports compare enabled routines, flag potential route cycles
+   and opposing requests within 60 seconds, and show gaps and truncated detail.
+   Replay approximates elapsed time from recorded timestamps and uses today's
+   routine definitions and target protection. It is not proof of device delivery.
+7. `explain_causality` accepts a `device` (optionally `event_id`) or a `routine`
+   id, plus `window` and an optional RFC 3339 end time `at`. Only recorded parent
+   links identify causes. A routine explanation replays its current definition.
+8. `propose_routine` takes `spec`, `reason`, optional `replaces` (same id), `mode`
+   and `caused_by`. It always requests seven days of real history. Turn on the
+   recorder for this; unavailable, empty or truncated replay cannot stage a draft.
+   `pending_approval` is the default. `shadow` reports immediate matches as
+   `routine.ran` without executing actions. Use pending approval for deferred
+   triggers. Drafts expire on engine restart or after seven days. An administrator
+   can inspect `flow.list.request@1` and send `flow.promote.request@1` with
+   `{"proposal_id":"..."}` to `/adapters/flow` to install the reviewed draft.
+
+9. `request_approval` takes `device`, `action`, optional `value`, `option` and
+   `caused_by`, plus a required one-line `reason` (up to 512 bytes). Ask for
+   an exact change, for example `{"device":"Garage/Freezer","action":"turn_off",
+   "reason":"The freezer is empty and ready to defrost"}`. A protected load
+   can return a pending ticket, never an immediate change. An administrator
+   must decide it outside MCP within five minutes. The hub holds the request
+   across client disconnects and checks the device again before acting.
+   The HTTP entry point is `POST /v1/approvals` with `device_id`, `request`
+   and `reason`. The decision uses the existing `POST /v1/approvals/{id}`.
+10. A settled `control_device` or `activate_scene` can return
+    `undo: {undo_token, expires_at_ms}`. Only reversible settings with a
+    known prior value and a matching device report are eligible. An early
+    answer from a slow device can be checked again with the same key.
+    Pass `{"undo_token":"..."}` once to `undo_action` (`POST /v1/requests/undo`)
+    within five minutes. The hub restores eligible targets under the caller's
+    current permissions. Check `reverted`, `skipped_modified` and, if present,
+    `unconfirmed`. Even a new report with the same value can invalidate a target.
+    The token and its expiry (Unix milliseconds) do not survive a hub restart.
 
 An owner can protect a controllable device with `PUT /v1/devices/{id}/protected-load`
 and `{"protected":true}`. Use `false` to remove that assignment. This setting cannot
@@ -174,3 +214,47 @@ dedicated agent whose grants are limited by both the credential and the agent ro
 Revoking the credential ends the stream. `--enable-raw-bus`
 adds technical path, message, access and request tools and their technical resources,
 still at agent permissions. Neither option enables event publication.
+
+### Resuming an MCP event stream
+
+`events/list` describes nine push events and their filters. To open a live stream,
+send `events/stream` without a cursor. Save the `cursor` on each processed
+`notifications/events/event` or `notifications/events/heartbeat`. To resume after
+a cancellation, send a new request in the same stdio session:
+
+```json
+{"jsonrpc":"2.0","id":42,"method":"events/stream","params":{"name":"device.changed","arguments":{"room":"Kitchen"},"cursor":"9123456789abcdef:0000002a"}}
+```
+
+`notifications/events/active` arrives first. When `truncated` is false, `replayed`
+counts the matching events strictly after the cursor. They arrive in order before
+live events, with the original event IDs, data and cursors and the new subscription
+ID. A replay in progress starts at the supplied cursor, so interruption before the
+first event is safe. When there are no matches the active cursor advances to the
+current head. The stream applies the new filter to the original event labels.
+Sequence numbers can skip because other events share the window.
+
+One scoped hub feed keeps at most 2,048 projected events and 16 MiB of serialized
+event data in memory, even when the last subscription is cancelled. Cursors are
+opaque `<epoch>:<sequence>` strings with two 64-bit hexadecimal fields. A new stdio session, hub disconnect, lag or
+seed overflow breaks continuity. A foreign, invalid, future or evicted position,
+or a matching event older than `maxAgeMs`, also results in `truncated: true` and
+`replayed: 0`. Re-read the relevant resources and continue from the fresh cursor.
+The hub SSE feed itself is live only.
+
+Before replay, the server checks the session's grants again. A changed grant set,
+an unavailable check or delegated access with an unobservable parent scope gives
+a gap instead of cached data. Revocation terminates the stream. Replay never
+reissues commands or resource updates.
+
+`health.alert` and `override.changed` accept `device` and `room` filters:
+
+- `health.alert` reports a new `offline`, `low_battery` (below 15%) or `route_flaps`
+  issue. The last requires an integration to report `route_flaps_24h` on a link
+  quality or signal fact and triggers at three or more. Recovery rearms each alert.
+- `override.changed` reports `acquired` (including renewals) or `expired` when a
+  refreshed hub policy confirms a lease change for the same visible device.
+  `expires_at_ms` uses the hub's monotonic clock. Seeding and replacing a device
+  do not count as lease changes.
+
+`routine.ran` preserves `mode: "active"` or `"shadow"` on both live and replayed events.

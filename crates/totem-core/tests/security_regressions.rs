@@ -4377,6 +4377,27 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     assert!(matches!(waiting.await.unwrap().kind, EventKind::Response { .. }));
     assert_ne!(bus.state_revision(id), preview.revision);
 
+    // Even an ordinary report while the owner is deciding invalidates the
+    // exact revision reviewed. A decision cannot cross that boundary.
+    while device.try_recv().is_some() {}
+    let mut held = std::pin::pin!(session.request_approval(change(), "Defrost again".into()));
+    let notice = tokio::select! {
+        result = &mut held => panic!("no approval: {result:?}"),
+        raised = asks.recv() => raised.unwrap(),
+    };
+    let ask: GrantAskPayload = serde_json::from_value(notice.event.payload).unwrap();
+    bus.emit(Event::fact(id, path.clone(), command.clone(), json!({"on":true}),
+        owner.clone(), Origin::Human)).unwrap();
+    bus.submit_approval(&owner, GrantApprovalPayload {
+        approval_id:ask.approval_id, correlation_id:ask.correlation_id,
+        payload_hash:ask.payload_hash, expires_at:ask.expires_at, approved:true, reason:None,
+    }).unwrap();
+    assert!(matches!(held.await.unwrap().kind, EventKind::Rejection { reason: RejectionReason::Denied { detail }, .. }
+        if detail == PolicyRefusal::RevisionConflict.to_string()));
+    while let Some(sent) = device.try_recv() {
+        assert!(!matches!(sent.event.kind, EventKind::Request { .. }));
+    }
+
     bus.protect_load(id, false).unwrap();
     let expected = session.preview(change()).unwrap().revision;
     bus.emit(Event::fact(id, path.clone(), command.clone(), json!({"on":true}), owner.clone(), Origin::Human)).unwrap();
@@ -4450,7 +4471,7 @@ async fn only_confirmed_scalar_changes_get_one_scoped_undo_and_a_press_invalidat
         json!({"title":"External text"}), adapter.clone(), Origin::Adapter)).unwrap());
     assert!(matches!(assistant.preview(linked).unwrap().gate, totem_core::safety::ActionGate::Refuse {
         refusal: totem_core::safety::PolicyRefusal::TaintedCausalChain }));
-    for round in 0..2 {
+    for round in 0..3 {
         let request = change();
         let request_id = request.id;
         let send = assistant.request(request);
@@ -4483,6 +4504,15 @@ async fn only_confirmed_scalar_changes_get_one_scoped_undo_and_a_press_invalidat
             let (outcome, ()) = tokio::join!(revert, handler);
             assert!(matches!(outcome.unwrap().kind, EventKind::Response { .. }));
             while sink.try_recv().is_some() {}
+        } else if round == 1 {
+            // The input arrives after the receipt was consumed, while the
+            // restore is queued. Reading an anchor once at lookup is not CAS.
+            let target = assistant.take_undo(handle).unwrap().remove(0);
+            ctx.emit(report()).unwrap();
+            assert!(matches!(target.restore().await, Err(totem_core::adapter::UndoFailure::Modified)));
+            while let Some(delivery) = sink.try_recv() {
+                assert!(!matches!(delivery.event.kind, EventKind::Request { .. }));
+            }
         } else {
             ctx.report_physical_control(report()).unwrap();
         }

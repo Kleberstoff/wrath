@@ -613,6 +613,18 @@ impl TotemClient {
         self.parse_json_response(resp).await
     }
 
+    /// Consume a recent receipt. Only the hub knows the original settings.
+    pub async fn undo_action(&self, body: &totem_protocol::UndoAction)
+        -> Result<totem_protocol::UndoReport, ClientError> {
+        self.post_json("/v1/requests/undo", body).await
+    }
+
+    /// Leave a change with the hub for an administrator to decide.
+    pub async fn request_approval(&self, body: &totem_protocol::RequestApproval)
+        -> Result<totem_protocol::ApprovalTicket, ClientError> {
+        self.post_json("/v1/approvals", body).await
+    }
+
     /// Calls `POST /v1/approvals/{approval_id}`.
     pub async fn approve(
         &self,
@@ -1332,6 +1344,7 @@ mod tests {
                                 Origin::Adapter,
                             );
                             json_response(&RequestResponse {
+                                change: None,
                                 correlation_id: CorrelationId::mint(),
                                 outcome,
                             })
