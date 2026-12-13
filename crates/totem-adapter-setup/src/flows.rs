@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use tokio::sync::watch;
-use totem_adapter_discovery::DiscoveryFoundPayload;
+use totem_adapter_discovery::{DiscoveryFoundPayload, DiscoveryTransport};
 pub use totem_adapter_hue::HueCredentials;
 use totem_adapter_hue::HuePairingConfig;
 use totem_adapter_lutron::{LapPairingConfig, LutronPairingBundle};
@@ -303,7 +303,11 @@ pub fn classify_candidate(payload: &DiscoveryFoundPayload) -> Option<DiscoveredF
         .collect();
     addresses.dedup();
     let advertised = crate::advertised::advertised_identity(
-        &payload.instance_name,
+        // An SSDP instance is the USN, never a display label. Keep explicit name records.
+        match payload.transport {
+            DiscoveryTransport::Mdns => &payload.instance_name,
+            DiscoveryTransport::Ssdp => "",
+        },
         &payload.service_type,
         &payload.properties,
     );
@@ -3935,7 +3939,7 @@ mod tests {
 
     use chrono::Utc;
     use serde_json::json;
-    use totem_adapter_discovery::{CatalogMatch, DiscoveryTransport};
+    use totem_adapter_discovery::CatalogMatch;
 
     use super::*;
 

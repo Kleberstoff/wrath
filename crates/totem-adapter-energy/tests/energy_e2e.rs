@@ -1020,3 +1020,83 @@ fn counter_jitter_out_of_order_and_real_resets_are_handled() {
         .unwrap();
     assert!((tracker.summary(false).grid_import_kwh - 5.10).abs() < 1e-6);
 }
+
+#[tokio::test]
+async fn dated_prices_use_only_the_selected_path_and_currency_and_fill_gaps_from_tariff() {
+    let h = TestHarness::new();
+    let mut config = replay_config(peak_off_peak_tariff()).with_subscribe_glob("/meters/**").unwrap()
+        .with_binding("/meters/**", EnergyRole::GridImport).unwrap();
+    config.price_source = Some(Path::new("/prices/spot").unwrap());
+    let (app, _) = build_energy_app(config).unwrap();
+    h.mount_app(app).await.unwrap();
+    let schema = totem_adapter_energy::energy_price();
+    for path in ["/prices/spot", "/prices/other"] {
+        h.register_thing(path, vec![schema.clone()], vec![]).unwrap();
+    }
+    h.register_thing("/meters/grid", vec![energy()], vec![]).unwrap();
+    h.register_thing("/meters/load", vec![power()], vec![]).unwrap();
+    let counter = |timestamp, kwh| h.emit("/meters/grid", energy(), json!({"timestamp":timestamp,"kwh":kwh})).unwrap();
+    counter(at(15, 30), 10.0);
+    await_summary_where(&h, |_| true).await;
+    emit_power(&h, "/meters/load", 4000.0, at(15, 30));
+    await_summary_where(&h, |s| s.sources.len() == 2).await;
+    for (path, currency, start, end, rate) in [
+        ("/prices/other", "USD", at(15, 45), at(16, 0), 99.0),
+        ("/prices/spot", "EUR", at(16, 0), at(16, 15), 99.0),
+        ("/prices/spot", "USD", at(16, 15), at(16, 30), 0.2),
+        ("/prices/spot", "USD", at(15, 30), at(15, 45), -0.1),
+    ] {
+        h.emit(path, schema.clone(), json!({"currency":currency,"start":start,"end":end,
+            "import_price_per_kwh":rate,"export_price_per_kwh":-0.02})).unwrap();
+    }
+    await_summary_where(&h, |s| s.active_import_rate_per_kwh == -0.1).await;
+    counter(at(16, 30), 14.0);
+    emit_power(&h, "/meters/load", 4000.0, at(16, 30));
+    let (_, s) = await_summary_where(&h, |s| s.grid_import_kwh == 8.0).await;
+    assert!((s.import_cost - 2.0 * (-0.1 + 0.1 + 0.4 + 0.2)).abs() < 1e-9);
+    assert_eq!(s.tier_breakdown["dynamic"].import_kwh, 4.0);
+    assert_eq!(s.active_tariff_tier, "peak");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_restores_the_checkpoint_and_counts_the_gap_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("energy.json");
+    let mut config = replay_config(flat_tariff()).with_binding("/grid", EnergyRole::GridImport).unwrap();
+    config.snapshot = Some(path.clone());
+    let h = TestHarness::new();
+    let (app, _) = build_energy_app(config.clone()).unwrap();
+    h.mount_app(app).await.unwrap();
+    h.register_thing("/grid", vec![energy(), power()], vec![]).unwrap();
+    for (hour, kwh) in [(10, 50), (11, 51)] {
+        h.emit("/grid", energy(), json!({"timestamp":at(hour, 0),"kwh":kwh})).unwrap();
+    }
+    await_summary_where(&h, |s| s.grid_import_kwh == 1.0).await;
+    // Let the periodic save run. The next observed Fact is a barrier behind the write.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+    emit_power(&h, "/grid", 4000.0, at(11, 15));
+    await_summary_where(&h, |s| s.sources["/grid"].last_watts.is_some()).await;
+    h.shutdown();
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let (app, engine) = build_energy_app(config.clone()).unwrap();
+    assert_eq!(engine.summary(false).grid_import_kwh, 1.0);
+    let h = TestHarness::new();
+    h.mount_app(app).await.unwrap();
+    h.register_thing("/grid", vec![energy(), power()], vec![]).unwrap();
+    for hour in [11, 12] {
+        emit_power(&h, "/grid", 4000.0, at(hour, 0));
+    }
+    h.emit("/grid", energy(), json!({"timestamp":at(12, 0),"kwh":53})).unwrap();
+    let (_, s) = await_summary_where(&h, |s| s.sources["/grid"].samples == 5).await;
+    assert_eq!(s.grid_import_kwh, 3.0);
+    h.shutdown();
+    config.bindings[0].role = EnergyRole::GridExport;
+    assert_eq!(build_energy_app(config.clone()).unwrap().1.tracked_source_count(), 0);
+    config.bindings[0].role = EnergyRole::GridImport;
+    std::fs::write(path, b"invalid").unwrap();
+    assert_eq!(build_energy_app(config).unwrap().1.tracked_source_count(), 0);
+}

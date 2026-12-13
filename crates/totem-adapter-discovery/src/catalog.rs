@@ -203,6 +203,39 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
+                    adapter_id: "totem-adapter-lutron".to_string(),
+                    rule_name: "mdns-lutron".to_string(),
+                    display_name: "Lutron Caseta Smart Bridge".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_lutron._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-ha-bridge".to_string(),
+                    rule_name: "mdns-home-assistant".to_string(),
+                    display_name: "Home Assistant".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_home-assistant._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-sonos".to_string(),
+                    rule_name: "mdns-sonos".to_string(),
+                    display_name: "Sonos Speaker".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_sonos._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
                     adapter_id: "totem-adapter-sonos".to_string(),
                     rule_name: "ssdp-sonos-zoneplayer".to_string(),
                     display_name: "Sonos Speaker".to_string(),
@@ -719,6 +752,22 @@ impl DiscoveryCatalog {
         Ok(count)
     }
 
+    /// Concrete PTR questions only. Instance and TXT conditions apply to replies.
+    pub fn mdns_browse_services(&self) -> Vec<String> {
+        let mut services: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.transport == DiscoveryTransport::Mdns)
+            .filter_map(|rule| rule.service_type.as_deref())
+            .map(normalize_service_type)
+            .filter(|name| !name.is_empty() && !name.contains('*'))
+            .map(|name| format!("{name}.local"))
+            .collect();
+        services.sort_unstable();
+        services.dedup();
+        services
+    }
+
     /// Evaluates all rules against an observed service and returns deterministic sorted matches.
     pub fn match_service(
         &self,
@@ -808,6 +857,25 @@ mod tests {
         assert!(wled[0].third_party);
         assert_eq!(wled[1].adapter_id, "totem-adapter-wled");
         assert!(!wled[1].third_party);
+    }
+
+    #[test]
+    fn browse_services_keep_existing_types_and_normalize_exact_mdns_rules_once() {
+        let mut catalog = DiscoveryCatalog::default_builtin();
+        let types = [None, Some("_example*"), Some("_EXAMPLE._tcp.LOCAL."), Some("_example._tcp")];
+        for service in types {
+            catalog.add_rule(CatalogRule {
+                service_type: service.map(str::to_string),
+                ..catalog.rules[0].clone()
+            });
+        }
+        let services = catalog.mdns_browse_services();
+        assert!(services.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(services.iter().all(|name| name.starts_with('_') && !name.contains('*')));
+        assert!(services.iter().any(|name| name == "_example._tcp.local"));
+        for service in crate::DEFAULT_MDNS_BROWSE_SERVICES {
+            assert!(services.iter().any(|name| name == service), "{service}");
+        }
     }
 
     #[test]

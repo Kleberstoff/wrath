@@ -57,7 +57,8 @@ use tokio::net::TcpStream;
 use totem_adapter_sdk::pure::{SchemaTag, ThingKey};
 use totem_adapter_sdk::totem_core::{PrincipalId, SafetyClass, Schema, SchemaName};
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult,
+    AdapterApp, AdapterAppBuilder, AdapterRuntime, EgressPolicy, HttpClient, HttpClientConfig,
+    SdkError, SdkResult,
 };
 use totem_adapter_vault::network::ip_in_cidrs;
 use totem_adapter_vault::{is_valid_secret_name, normalize_secret_name, VaultStore};
@@ -687,7 +688,7 @@ struct Shared {
     state: Mutex<SolarState>,
     link: Link,
     codec: SolarCodec,
-    prefix: String,
+    config: SolarConfig,
 }
 
 impl Shared {
@@ -698,16 +699,33 @@ impl Shared {
         effects
     }
 
-    fn bus_path(&self, key: &ThingKey) -> String {
-        format!("{}/{}", self.prefix, key.as_str())
-    }
-
     fn wants_scan(&self) -> bool {
         self.codec.wants_scan(&self.state.lock())
     }
+}
 
-    /// Performs the effects of a poll: mounts, Facts and diagnostics.
-    fn apply_effects(&self, rt: &AdapterRuntime, effects: Vec<SolarEffect>) {
+impl SolarConfig {
+    /// Common manifest for both polled devices and host-supplied meter streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns configuration, schema or manifest validation failures.
+    pub fn app_builder(&self) -> SdkResult<AdapterAppBuilder> {
+        self.validate()?;
+        let registered = solar_schemas();
+        validate_schemas(&registered)?;
+        let mut builder = AdapterApp::builder(&self.name, &self.owned_prefix)?
+            .version(env!("CARGO_PKG_VERSION"))
+            .register_schemas(registered)
+            .egress_local_only(self.egress_cidrs.clone());
+        for tag in EMITTED_TAGS {
+            builder = builder.emit_schema(schema_name(tag)?);
+        }
+        Ok(builder)
+    }
+
+    /// Performs the codec's mounts, Facts and diagnostics for this device.
+    pub fn apply_effects(&self, rt: &AdapterRuntime, effects: Vec<SolarEffect>) {
         for effect in effects {
             match effect {
                 SolarEffect::MountThing { key, emitted } => {
@@ -751,7 +769,9 @@ impl Shared {
             }
         }
     }
+}
 
+impl Shared {
     /// Performs one full poll cycle and reports whether every exchange succeeded.
     async fn poll_once(&self, rt: &AdapterRuntime) -> bool {
         let mut failure: Option<String> = None;
@@ -788,7 +808,7 @@ impl Shared {
                     }
                 };
                 let effects = self.reduce(input);
-                self.apply_effects(rt, effects);
+                self.config.apply_effects(rt, effects);
             }
 
             if !scanning {
@@ -893,7 +913,7 @@ async fn run_poll_loop(rt: AdapterRuntime, shared: Arc<Shared>, base: Duration) 
             // Withdraw the last known readings so an integrator stops integrating a value the
             // device stopped reporting.
             let effects = shared.reduce(SolarInput::Reset);
-            shared.apply_effects(&rt, effects);
+            shared.config.apply_effects(&rt, effects);
         }
     }
     Ok(())
@@ -924,39 +944,25 @@ pub fn build_solar_adapter_with_vault(
     config: SolarConfig,
     vault: Arc<VaultStore>,
 ) -> SdkResult<Arc<AdapterApp>> {
-    config.validate()?;
-
-    let registered = solar_schemas();
-    validate_schemas(&registered)?;
-
+    let builder = config.app_builder()?;
     let token = resolve_token(&config, &vault)?;
-    let prefix = config.owned_prefix.trim_end_matches('/').to_string();
+    let poll_interval = config.poll_interval;
     let shared = Arc::new(Shared {
         state: Mutex::new(SolarState::default()),
         link: Link::new(&config, token)?,
         codec: config.codec(),
-        prefix,
+        config,
     });
-
-    let mut builder = AdapterApp::builder(&config.name, &config.owned_prefix)?
-        .version(env!("CARGO_PKG_VERSION"))
-        .register_schemas(registered)
-        .egress_local_only(config.egress_cidrs.clone());
-
-    for tag in EMITTED_TAGS {
-        builder = builder.emit_schema(schema_name(tag)?);
-    }
 
     let init_shared = Arc::clone(&shared);
     let run_shared = Arc::clone(&shared);
-    let poll_interval = config.poll_interval;
     let app = builder
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
                 // The device the person entered exists from the start, under the name they
                 // gave it, whether or not it answers.
-                shared.apply_effects(&rt, shared.codec.entered_mounts());
+                shared.config.apply_effects(&rt, shared.codec.entered_mounts());
                 // A device that is offline at start-up must not stop the adapter from becoming
                 // ready: the poll loop retries with backoff and the operator sees a diagnostic.
                 if !shared.poll_once(&rt).await {

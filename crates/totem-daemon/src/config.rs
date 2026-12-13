@@ -1817,6 +1817,9 @@ max_active_candidates = 128
                 require_path_prefix(&energy.owned_prefix, "energy.owned_prefix")?;
                 require_non_empty(&energy.subscribe_glob, "energy.subscribe_glob")?;
                 require_non_empty(&energy.currency, "energy.currency")?;
+                if let Some(path) = &energy.price_source {
+                    require_totem_path(path, "energy.price_source")?;
+                }
                 if let Some(offset) = energy.utc_offset_minutes.filter(|o| !(-720..=840).contains(o)) {
                     return Err(ConfigError::Validation(format!(
                         "energy.utc_offset_minutes ({offset}) must be in [-720, 840]"
@@ -1939,7 +1942,7 @@ max_active_candidates = 128
         }
 
         if let Some(section) = &self.solar {
-            validate_solar_section(section, &mut adapter_names)?;
+            validate_solar_section(section, self.mqtt.as_ref(), &mut adapter_names)?;
         }
 
         if let Some(section) = &self.ev {
@@ -5375,7 +5378,7 @@ impl Default for MqttSection {
             client_id: "totem-daemon".to_string(),
             username: None,
             password: None,
-            discovery_prefix: "totem".to_string(),
+            discovery_prefix: totem_adapter_mqtt::MqttAdapterConfig::default().discovery_prefix,
             owned_prefix: "/mqtt".to_string(),
             allowed_cidrs: Vec::new(),
             tls: false,
@@ -6179,8 +6182,9 @@ pub struct EnergySection {
     pub subscribe_glob: String,
     /// ISO 4217 currency code used in rolled-up Facts.
     pub currency: String,
-    /// Local UTC offset in minutes, used to bucket readings by day. Unset follows the home's
-    /// time zone (`[daemon] time_zone`), at its offset when the hub starts.
+    /// Exact Thing path publishing dated electricity rates.
+    pub price_source: Option<String>,
+    /// Fixed offset in minutes. Unset follows the home's time zone including clock changes.
     pub utc_offset_minutes: Option<i32>,
     /// Fallback import price per kWh.
     pub default_import_rate: f64,
@@ -6209,6 +6213,7 @@ impl Default for EnergySection {
             owned_prefix: "/adapters/energy".to_string(),
             subscribe_glob: "/**".to_string(),
             currency: "USD".to_string(),
+            price_source: None,
             utc_offset_minutes: None,
             default_import_rate: 0.15,
             default_export_rate: 0.05,
@@ -8095,6 +8100,10 @@ pub struct SolarDevice {
     pub owned_prefix: String,
     /// Which local protocol the device speaks: `"envoy"`, `"sunspec"` or `"dsmr"`.
     pub dialect: String,
+    /// DSMR reader connection: a TCP bridge or an exact topic on the configured MQTT broker.
+    pub transport: String,
+    /// Raw meter telegram topic for MQTT.
+    pub topic: Option<String>,
     /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
     pub host: String,
     /// Device port; `0` means the dialect's default port.
@@ -8126,6 +8135,8 @@ impl Default for SolarDevice {
             name: String::new(),
             owned_prefix: String::new(),
             dialect: "envoy".to_string(),
+            transport: "tcp".to_string(),
+            topic: None,
             host: String::new(),
             port: 0,
             scheme: "https".to_string(),
@@ -8150,6 +8161,8 @@ impl fmt::Debug for SolarDevice {
             .field("name", &self.name)
             .field("owned_prefix", &self.owned_prefix)
             .field("dialect", &self.dialect)
+            .field("transport", &self.transport)
+            .field("topic", &self.topic)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("scheme", &self.scheme)
@@ -10749,6 +10762,7 @@ fn validate_frigate_section(
 
 fn validate_solar_section(
     section: &SolarSection,
+    mqtt: Option<&MqttSection>,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
     let mut prefixes: HashSet<String> = HashSet::new();
@@ -10777,7 +10791,33 @@ fn validate_solar_section(
             &["envoy", "sunspec", "dsmr"],
             &format!("{field}.dialect"),
         )?;
-        totem_adapter_solar::net_policy::validate_host(device.host.trim()).map_err(|err| {
+        require_one_of(&device.transport, &["tcp", "mqtt"], &format!("{field}.transport"))?;
+        let host = if device.transport.trim() == "mqtt" {
+            if device.dialect.trim() != "dsmr" || !device.host.is_empty() || device.port != 0
+                || device.secret_handle.is_some() || device.pinned_ca_pem.is_some()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.transport = mqtt requires dsmr and uses the host, port and credentials from [mqtt]"
+                )));
+            }
+            let topic = device.topic.as_deref().unwrap_or_default();
+            if topic.len() > u16::MAX as usize || topic.starts_with("$share/") || topic.starts_with("$queue/")
+                || topic.chars().any(char::is_control)
+                || totem_adapter_mqtt::discovery::validate_concrete_mqtt_topic("topic", topic).is_err()
+            {
+                return Err(ConfigError::Validation(format!("{field}.topic must be one exact MQTT topic")));
+            }
+            let broker = mqtt.filter(|broker| broker.enabled).ok_or_else(|| {
+                ConfigError::Validation(format!("{field}.transport = mqtt requires an enabled [mqtt] broker"))
+            })?;
+            broker.host.as_str()
+        } else {
+            if device.topic.is_some() {
+                return Err(ConfigError::Validation(format!("{field}.topic requires transport = mqtt")));
+            }
+            device.host.trim()
+        };
+        totem_adapter_solar::net_policy::validate_host(host).map_err(|err| {
             ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
         })?;
         // Port `0` means the dialect's default port, which the shell applies.
@@ -13226,6 +13266,7 @@ radius_m = 150.0
 [energy]
 enabled = true
 owned_prefix = "/adapters/energy"
+price_source = "/prices/day-ahead"
 subscribe_glob = "/meters/**"
 currency = "EUR"
 utc_offset_minutes = 60
@@ -13245,6 +13286,9 @@ role = "grid_net"
             DaemonConfig::from_toml_str_with_env(&valid, |_| None).expect("valid energy config");
         let energy = config.energy.expect("energy section");
         assert_eq!(energy.bindings.len(), 2);
+        assert_eq!(energy.price_source.as_deref(), Some("/prices/day-ahead"));
+        let glob = valid.replace("/prices/day-ahead", "/prices/**");
+        assert!(DaemonConfig::from_toml_str_with_env(&glob, |_| None).is_err());
         assert_eq!(energy.currency, "EUR");
         assert!(energy.emit_on_update);
 

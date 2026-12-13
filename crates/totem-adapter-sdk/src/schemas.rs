@@ -1068,6 +1068,52 @@ pub fn power_schema() -> Schema {
     .with_description("Instantaneous electrical power in watts, with an optional energy role")
 }
 
+/// Canonical schema name for a dated pair of electricity prices.
+pub fn energy_price() -> SchemaName {
+    SchemaName::parse("energy_price@1").expect("static schema valid")
+}
+
+/// Rates in major currency units per kWh over the half-open interval [start, end).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnergyPrice {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub currency: String,
+    pub import_price_per_kwh: f64,
+    pub export_price_per_kwh: f64,
+}
+
+pub fn energy_price_schema() -> Schema {
+    let rate = json!({"type": "number", "minimum": -1_000_000, "maximum": 1_000_000});
+    Schema::new(
+        energy_price(),
+        json!({
+            "type": "object",
+            "required": ["start", "end", "currency", "import_price_per_kwh", "export_price_per_kwh"],
+            "properties": {
+                "start": {"type": "string", "format": "date-time"},
+                "end": {"type": "string", "format": "date-time"},
+                "currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                "import_price_per_kwh": rate,
+                "export_price_per_kwh": rate
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Import and export prices per kWh from start inclusive to end exclusive")
+}
+
+impl TypedSchema for EnergyPrice {
+    fn schema_name() -> SchemaName {
+        energy_price()
+    }
+
+    fn schema_descriptor() -> Schema {
+        energy_price_schema()
+    }
+}
+
 /// Descriptor for `energy@1` (retained, `SafetyClass::Standard`).
 ///
 /// `cumulative` (the default) means `kwh` is a counter that only grows until it is reset;
@@ -1531,6 +1577,7 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         outlet_schema(),
         power_schema(),
         energy_schema(),
+        energy_price_schema(),
         valve_schema(),
         security_system_schema(),
         battery_schema(),

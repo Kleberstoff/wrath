@@ -439,11 +439,17 @@ async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
         let (status, body) = api
             .call(reqwest::Method::PATCH, &format!("/v1/integrations/{id}"), Some(json!({ "values": { group.key: list } })))
             .await;
-        if status != StatusCode::OK {
+        // An option belonging to another type (such as MQTT on an Envoy) must be
+        // refused by name and leave the same saved secrets in place.
+        if field.only_when.is_some_and(|(select, option)| item_option(group, select) != option) {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+            assert_eq!(body["error"]["field"], format!("{}.0.{}", group.key, field.key));
+        } else if status != StatusCode::OK {
             problems.push(format!("{id}: changing {} was refused: {body}", field.key));
             continue;
+        } else {
+            changed.push(field.key);
         }
-        changed.push(field.key);
         let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
         for secret in &secrets {
             if settings["secrets"][key(secret.key)]["saved"] != json!(true) {

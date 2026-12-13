@@ -144,6 +144,7 @@ fn wiz_core(kv: &MemoryKv) -> (EngineCore, Arc<WizCodec>) {
 async fn discovery_mounts_each_profile_and_only_changes_are_published() {
     let (lab, script) = wiz_lab();
     let (mut engine, _) = wiz_core(&MemoryKv::new());
+    assert!(engine.restore().is_empty());
 
     let found = tick(&mut engine, script.as_ref()).await;
     let mut mounted = mounts(&found);
@@ -924,7 +925,10 @@ async fn paths_survive_a_restart_through_the_private_store() {
     );
     drop(first);
 
-    let (mut second, _) = wiz_core(&kv);
+    let mut derived = derive_local("wiz", &[]);
+    derived.polls_per_tick = 1;
+    derived.discovery.every_secs = 2 * derived.poll.every_secs;
+    let mut second = core(derived, Arc::new(WizCodec::default()), &kv, Vec::new());
     let restored = second.restore();
     let mut mounted = mounts(&restored);
     mounted.sort();
@@ -936,6 +940,17 @@ async fn paths_survive_a_restart_through_the_private_store() {
         ],
         "mounted before any reply"
     );
+
+    let initial = tick(&mut second, script.as_ref()).await;
+    let polled = facts(&initial, "switch");
+    assert_eq!(polled.len(), 1, "first tick polls within budget");
+    assert!(matches!(second.plan_tick(), TickPlan::Discovery(_)));
+
+    let next = tick(&mut second, script.as_ref()).await;
+    let resumed = facts(&next, "switch");
+    assert_eq!(resumed.len(), 1);
+    assert_ne!(polled[0].0, resumed[0].0, "resume the round robin");
+    assert!(matches!(second.plan_tick(), TickPlan::Discovery(_)));
 }
 
 #[tokio::test]

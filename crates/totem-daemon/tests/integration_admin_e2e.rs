@@ -1022,36 +1022,54 @@ async fn what_was_found_is_still_listed_after_a_restart_with_its_age() {
     let daemon = start_minimal(dir.path()).await;
     let api = Api::new(&daemon, ROOT_TOKEN);
     let seen = chrono::DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap();
+    let earlier = seen - chrono::Duration::seconds(10);
+    let ssdp = |id: &str, address, time| DiscoveryFoundPayload {
+        transport: DiscoveryTransport::Ssdp,
+        service_type: "upnp:rootdevice".into(),
+        instance_name: format!("uuid:{id}::upnp:rootdevice"),
+        port: None,
+        ..hue_advert(id, "Philips Hue Bridge (SSDP)", address, time, 3600)
+    };
     announce(
         &daemon,
         &[
-            hue_advert("fp-hall", "Hall Bridge", "192.168.1.30", seen, 3600),
+            hue_advert("fp-hall", "Hall Bridge", "192.168.1.30", earlier, 3600),
+            ssdp("ssdp-hall", "192.168.1.30", seen),
+            ssdp("ssdp-hall", "192.168.1.30", seen),
+            ssdp("ssdp-loft", "192.168.1.32", earlier),
+            hue_advert("fp-loft", "Loft Bridge", "192.168.1.32", seen, 31),
             hue_advert("fp-short", "Short Bridge", "192.168.1.31", seen, 31),
         ],
     );
     let before = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let listed = api.found().await;
-            if listed.len() == 2 {
+            if listed.len() == 3 {
                 break listed;
             }
         }
-    }).await.expect("both bridges should be listed");
+    }).await.expect("all three bridges should be listed");
+    assert!(before.iter().any(|item| item["name"] == "Loft Bridge"));
     let hall = |list: &[Value]| list.iter().find(|item| item["name"] == "Hall Bridge").cloned();
     let before = hall(&before).expect("the bridge is listed");
     assert_eq!(before["last_seen_ms"], seen.timestamp_millis());
     daemon.shutdown().await.expect("clean shutdown");
 
-    // Age only the short-lived entry while the hub is down.
+    // Age the short-lived announcements while the hub is down. Loft still has SSDP.
     let path = dir.path().join(totem_daemon::admin::FOUND_FILE);
     let mut saved: Vec<DiscoveryFoundPayload> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let short = saved.iter_mut().find(|p| p.fingerprint == "fp-short").unwrap();
-    short.expires_at = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    for fingerprint in ["fp-short", "fp-loft"] {
+        let short = saved.iter_mut().find(|p| p.fingerprint == fingerprint).unwrap();
+        short.expires_at = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    }
     std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let daemon = start_minimal(dir.path()).await;
     let api = Api::new(&daemon, ROOT_TOKEN);
     let after = api.found().await;
     assert_eq!(hall(&after), Some(before), "listed after the restart: {after:?}");
+    assert_eq!(after.len(), 2);
+    let loft = after.iter().find(|item| item["address"] == "192.168.1.32").unwrap();
+    assert_eq!(loft["name"], totem_daemon::integrations::display_name("hue"));
     assert!(after.iter().all(|item| item["name"] != "Short Bridge"), "{after:?}");
     daemon.shutdown().await.expect("clean shutdown");
 }

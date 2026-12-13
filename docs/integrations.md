@@ -635,8 +635,9 @@ file below is the alternative.
 
 **You need:** the MQTT server's address, and a user name and password if it requires them.
 
-**Devices that appear:** devices that publish discovery messages under the `discovery_prefix`
-topic.
+**Devices that appear:** by default, the hub looks for announcements under `homeassistant/`,
+including when you add MQTT in the app. If your devices announce under `totem/`, set
+`discovery_prefix = "totem"` in the configuration file.
 
 ```toml
 [mqtt]
@@ -644,6 +645,7 @@ enabled = true
 host = "192.168.1.20"
 username = "totem"
 password = "${TOTEM_MQTT_PASSWORD}"
+discovery_prefix = "homeassistant"
 allowed_cidrs = ["192.168.1.20/32"]
 ```
 
@@ -653,7 +655,7 @@ allowed_cidrs = ["192.168.1.20/32"]
 | `port` | `1883` | The MQTT server's port. |
 | `username` | none | User name, if needed. |
 | `password` | none | Password: `"${VARIABLE}"` or `"secret://<name>"` saved for `/adapters/mqtt`. A password needs a `username`. |
-| `discovery_prefix` | `"totem"` | The topic devices announce themselves under. |
+| `discovery_prefix` | `"homeassistant"` | The topic prefix devices announce themselves under. |
 | `client_id` | `"totem-daemon"` | The name the hub uses on the MQTT server. |
 | `tls` | `false` | Set to `true` to connect to the MQTT server over TLS (usually port `8883`). |
 | `ca_pem_path` | none | Path to a PEM CA certificate file to trust when `tls = true`. When omitted, the system trust store is used. |
@@ -765,7 +767,9 @@ is the alternative.
 device's ESPHome configuration under `api: encryption: key`).
 
 **Devices that appear:** everything the device exposes: lights, switches, sensors, binary
-sensors, climate, covers and buttons.
+sensors, climate, covers and buttons. The hub reports W or kW as watts and Wh or kWh as
+kilowatt-hours alongside the original readings. To include a meter in [Energy](#energy), bind
+its sensor path (for example, `/esphome/sensor/meter`) to a role in `[[energy.bindings]]`.
 
 ```toml
 [esphome]
@@ -957,12 +961,12 @@ inverters and meters that speak SunSpec over Modbus, and smart meters with a P1 
 per device. It only reads.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Solar and smart
-meters**. It asks for each device's name, address and type, and an access token for an Enphase
-gateway. Select **Add another device** for each one after the first. The configuration file below
-is the alternative.
+meters**. Choose a type and enter the address. Leave **Port** blank to use the default.
+For a smart meter reader that publishes to MQTT, add [MQTT](#mqtt) first, then choose
+**MQTT broker** and enter the exact topic instead of an address and port.
 
-**You need:** each device's address. An Enphase gateway also needs its access token, saved in
-the vault.
+**You need:** the device's address or its MQTT topic. An Enphase gateway also needs its access
+token, saved in the vault.
 
 **Devices that appear:** power and energy readings for production, consumption and the grid,
 and battery level where there is one. From the moment a device is added, before it answers, it
@@ -993,10 +997,39 @@ totemd vault seal-secret --adapter /adapters/roof --name envoy_token --kind pass
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `dialect` | `"envoy"` | `"envoy"`, `"sunspec"` or `"dsmr"`. |
-| `host` | none | The device's address. |
+| `host` | none | Device address for direct connections. Omit for MQTT. |
+| `port` | `0` | Direct connection port in `[[solar.devices]]`. Zero or omitted selects Envoy 443, SunSpec 502 or DSMR 1502. |
+| `transport` | `"tcp"` | DSMR: a serial-to-TCP bridge or `"mqtt"` for a reader on the enabled `[mqtt]` broker. |
+| `topic` | none | Required for MQTT. One case-sensitive topic without wildcards. |
 | `meter_role` | `"grid"` | For a SunSpec meter: what it measures. |
 | `secret_handle` | none | The Envoy access token from the vault. |
-| `poll_interval_secs` | built in | How often to read the device. |
+| `poll_interval_secs` | `15` | How often to poll. For MQTT the meter is marked offline after four intervals without a valid telegram. |
+
+For a P1/HAN reader that publishes to MQTT, add a device to the enabled solar section.
+If you already have an `[mqtt]` section, keep it and add just the `[[solar.devices]]` entry.
+
+```toml
+[mqtt]
+enabled = true
+host = "192.168.1.20"
+allowed_cidrs = ["192.168.1.20/32"]
+
+[[solar.devices]]
+name = "grid"
+owned_prefix = "/solar/grid"
+dialect = "dsmr"
+transport = "mqtt"
+topic = "meter/telegram"
+```
+
+The reader must publish one complete raw telegram per message, from `/` through `!` and the
+four checksum digits. Totem skips status messages and fragments and checks the CRC before
+using any reading. The meter uses the broker's port, sign-in and TLS settings with its own
+client ID. Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
+the certificate must cover that IP address because Totem connects to the checked IP.
+
+For both connections, import and export use the billing totals `1-0:1.8.0` and `1-0:2.8.0`
+in kWh. If one is missing, Totem adds tariffs 1 and 2 for that direction when both are present.
 
 ### EV chargers
 
@@ -1050,9 +1083,13 @@ prices.
 [energy]
 enabled = true
 currency = "EUR"
-utc_offset_minutes = 60
+# price_source = "/prices/day-ahead"
 default_import_rate = 0.30
 default_export_rate = 0.08
+
+[[energy.bindings]]
+glob = "/meters/grid"
+role = "grid_import"
 
 [[energy.bindings]]
 glob = "/solar/roof/**"
@@ -1062,9 +1099,30 @@ role = "solar"
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `currency` | `"USD"` | Your currency code. |
-| `utc_offset_minutes` | the home's time zone | Your time zone's offset from UTC in minutes, for daily totals. Leave it out to use the home's time zone (`time_zone` under `[daemon]`), at its offset when the hub starts. |
-| `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold. |
+| `utc_offset_minutes` | the home's time zone | A fixed offset in minutes. Leave it out to follow `[daemon] time_zone`, including daylight saving. |
+| `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold when no dated price applies. |
+| `price_source` | none | Exact path of the Thing that publishes your prices. Wildcards are not accepted. |
 | `bindings` | none | Which readings are what: `role` is `grid_import`, `grid_export`, `grid_net`, `solar`, `battery_charge`, `battery_discharge`, `battery_net` or `ev_charger`. |
+
+Totals restart at local midnight, even with no new readings. The hub saves changed totals,
+meter baselines and prices together every 30 seconds in `energy.json` in the data folder.
+After a restart a cumulative meter covers the gap since the last save. Energy spreads each
+increment evenly over the time between readings and counts only today's share. When the same
+meter reports both watts and a counter, the counter takes precedence.
+
+**Dated prices:** A plugin can declare `spot = ["energy_price"]` under `[profiles]`. Its
+`decodeState` can return the following object to publish one `energy_price@1` interval:
+
+```json
+{"energy_price":{"start":"2026-01-15T10:00:00Z","end":"2026-01-15T10:15:00Z",
+ "currency":"EUR","import_price_per_kwh":-0.05,"export_price_per_kwh":0.01}}
+```
+
+Use timestamps with an offset. The start is included and the end is excluded. Give the
+final price including fees and taxes in currency units per kWh, not cents or per MWh.
+Both rates can be negative. Publish non-overlapping intervals before the readings they
+price. Energy keeps up to 512 intervals and uses the configured tariff for gaps or a
+different currency. Later prices do not revise costs already counted.
 
 ### Power estimates
 

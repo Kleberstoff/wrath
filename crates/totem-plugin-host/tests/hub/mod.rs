@@ -17,6 +17,7 @@ pub fn hub() -> TestHarness {
         schemas::battery_schema(),
         schemas::power_schema(),
         schemas::energy_schema(),
+        schemas::energy_price_schema(),
         schemas::motion_schema(),
         schemas::availability_schema(),
         Schema::new(

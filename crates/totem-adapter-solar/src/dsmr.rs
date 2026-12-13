@@ -78,10 +78,14 @@ pub const OBIS_TIMESTAMP: &str = "0-0:1.0.0";
 pub const OBIS_METER_SERIAL: &str = "0-0:96.1.1";
 /// OBIS code of the active tariff (`0-0:96.14.0`).
 pub const OBIS_TARIFF: &str = "0-0:96.14.0";
+/// Billing register for imported energy across all tariffs.
+pub const OBIS_IMPORT_TOTAL: &str = "1-0:1.8.0";
 /// OBIS code of imported energy on tariff 1 (`1-0:1.8.1`).
 pub const OBIS_IMPORT_T1: &str = "1-0:1.8.1";
 /// OBIS code of imported energy on tariff 2 (`1-0:1.8.2`).
 pub const OBIS_IMPORT_T2: &str = "1-0:1.8.2";
+/// Billing register for exported energy across all tariffs.
+pub const OBIS_EXPORT_TOTAL: &str = "1-0:2.8.0";
 /// OBIS code of exported energy on tariff 1 (`1-0:2.8.1`).
 pub const OBIS_EXPORT_T1: &str = "1-0:2.8.1";
 /// OBIS code of exported energy on tariff 2 (`1-0:2.8.2`).
@@ -241,6 +245,22 @@ pub fn find_telegram(buffer: &[u8]) -> Result<Option<TelegramSpan>, DsmrError> {
     Ok(Some(TelegramSpan { start, end }))
 }
 
+/// One MQTT publish must contain a whole telegram. Never join separate messages
+/// or mistake a slash in status JSON for a header. The codec checks the CRC.
+#[must_use]
+pub fn telegram_payload(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"/") || bytes.len() > MAX_TELEGRAM_BYTES + 2 {
+        return None;
+    }
+    if bytes.ends_with(b"\r\n") {
+        bytes.truncate(bytes.len() - 2);
+    } else if bytes.ends_with(b"\n") {
+        bytes.pop();
+    }
+    let span = find_telegram(&bytes).ok()??;
+    (span.end == bytes.len() && bytes.contains(&b'\n')).then_some(bytes)
+}
+
 /// One parsed OBIS line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObisEntry {
@@ -326,10 +346,14 @@ pub struct DsmrReading {
     pub meter_serial: Option<String>,
     /// Active tariff indicator.
     pub tariff_indicator: Option<u16>,
+    /// Meter's import billing register, in kilowatt-hours.
+    pub import_kwh_billing: Option<f64>,
     /// Imported energy on tariff 1, in kilowatt-hours.
     pub import_kwh_tariff1: Option<f64>,
     /// Imported energy on tariff 2, in kilowatt-hours.
     pub import_kwh_tariff2: Option<f64>,
+    /// Meter's export billing register, in kilowatt-hours.
+    pub export_kwh_billing: Option<f64>,
     /// Exported energy on tariff 1, in kilowatt-hours.
     pub export_kwh_tariff1: Option<f64>,
     /// Exported energy on tariff 2, in kilowatt-hours.
@@ -351,22 +375,18 @@ pub struct DsmrReading {
 }
 
 impl DsmrReading {
-    /// Total imported energy across both tariffs, when both registers are present.
+    /// Billed imported energy, falling back to the sum of two complete tariffs.
     #[must_use]
     pub fn import_kwh_total(&self) -> Option<f64> {
-        match (self.import_kwh_tariff1, self.import_kwh_tariff2) {
-            (Some(first), Some(second)) => Some(first + second),
-            _ => None,
-        }
+        self.import_kwh_billing
+            .or_else(|| Some(self.import_kwh_tariff1? + self.import_kwh_tariff2?))
     }
 
-    /// Total exported energy across both tariffs, when both registers are present.
+    /// Billed exported energy, falling back to the sum of two complete tariffs.
     #[must_use]
     pub fn export_kwh_total(&self) -> Option<f64> {
-        match (self.export_kwh_tariff1, self.export_kwh_tariff2) {
-            (Some(first), Some(second)) => Some(first + second),
-            _ => None,
-        }
+        self.export_kwh_billing
+            .or_else(|| Some(self.export_kwh_tariff1? + self.export_kwh_tariff2?))
     }
 }
 
@@ -509,6 +529,10 @@ fn apply_entry(reading: &mut DsmrReading, entry: &ObisEntry) -> Result<(), DsmrE
     }
 
     match code {
+        OBIS_IMPORT_TOTAL => {
+            require_unit(entry, "kWh")?;
+            reading.import_kwh_billing = Some(decimal(entry)?);
+        }
         OBIS_IMPORT_T1 => {
             require_unit(entry, "kWh")?;
             reading.import_kwh_tariff1 = Some(decimal(entry)?);
@@ -516,6 +540,10 @@ fn apply_entry(reading: &mut DsmrReading, entry: &ObisEntry) -> Result<(), DsmrE
         OBIS_IMPORT_T2 => {
             require_unit(entry, "kWh")?;
             reading.import_kwh_tariff2 = Some(decimal(entry)?);
+        }
+        OBIS_EXPORT_TOTAL => {
+            require_unit(entry, "kWh")?;
+            reading.export_kwh_billing = Some(decimal(entry)?);
         }
         OBIS_EXPORT_T1 => {
             require_unit(entry, "kWh")?;
@@ -606,6 +634,9 @@ mod tests {
 
         assert_eq!(find_telegram(b"no telegram here"), Ok(None));
         assert_eq!(find_telegram(b"/XMX5\r\n1-0:1.8.1(0*kWh)\r\n"), Ok(None));
+        for fragment in ["/HAN\r\n!12\r\n", "/HAN\r\n!123\r\n", "/!1234"] {
+            assert_eq!(telegram_payload(fragment.as_bytes().to_vec()), None);
+        }
         // The terminator arrived but the CRC has not.
         assert_eq!(find_telegram(b"/XMX5\r\n!1A"), Ok(None));
     }
@@ -638,6 +669,28 @@ mod tests {
             reading.phase_current_a,
             [Some(0.25), Some(0.18), Some(0.145)]
         );
+    }
+
+    #[test]
+    fn billing_registers_win_independently_of_tariffs_and_line_order() {
+        let import = "1-0:1.8.0(0*kWh)\r\n";
+        let export = "1-0:2.8.0(9.5*kWh)\r\n";
+        let splits = "1-0:1.8.1(1*kWh)\r\n1-0:1.8.2(2*kWh)\r\n1-0:2.8.1(4*kWh)\r\n1-0:2.8.2(5*kWh)\r\n";
+        for (lines, imported, exported) in [
+            (format!("{import}{export}"), 0.0, 9.5),
+            (format!("{import}{splits}{export}"), 0.0, 9.5),
+            (format!("{export}{splits}{import}"), 0.0, 9.5),
+            (format!("{import}{splits}"), 0.0, 9.0),
+            (format!("{export}{splits}"), 3.0, 9.5),
+        ] {
+            let reading = parse_telegram(&seal(&format!("/HAN\r\n{lines}"))).unwrap();
+            assert_eq!(reading.import_kwh_total(), Some(imported));
+            assert_eq!(reading.export_kwh_total(), Some(exported));
+        }
+        assert!(matches!(
+            parse_telegram(&seal("/HAN\r\n1-0:2.8.0(1*kW)\r\n")),
+            Err(DsmrError::UnexpectedUnit { .. })
+        ));
     }
 
     #[test]

@@ -860,7 +860,8 @@ pub fn parse_device_discovery(
     Ok(out)
 }
 
-fn validate_concrete_mqtt_topic(field: &str, topic: &str) -> Result<(), DiscoveryParseError> {
+/// Checks that a topic is a concrete MQTT name rather than a subscription filter.
+pub fn validate_concrete_mqtt_topic(field: &str, topic: &str) -> Result<(), DiscoveryParseError> {
     if topic.trim().is_empty() {
         return Err(DiscoveryParseError::InvalidTopic {
             field: field.to_string(),

@@ -3776,10 +3776,11 @@ name = "totem-adapter-energy"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "parking_lot",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "totem-adapter-flow",
  "totem-adapter-sdk",
  "tracing",
 ]

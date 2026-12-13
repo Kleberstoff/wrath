@@ -1411,14 +1411,6 @@
        "default": null
       },
       {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The device's address, for example 192.168.1.70.",
-       "default": null
-      },
-      {
        "key": "dialect",
        "label": "Type",
        "kind": "select",
@@ -1439,6 +1431,64 @@
          "label": "Smart meter reader"
         }
        ]
+      },
+      {
+       "key": "transport",
+       "label": "Connection",
+       "kind": "select",
+       "required": false,
+       "help": "Choose how the reader sends meter readings.",
+       "default": "tcp",
+       "options": [
+        {
+         "value": "tcp",
+         "label": "Direct connection"
+        },
+        {
+         "value": "mqtt",
+         "label": "MQTT broker"
+        }
+       ],
+       "only_when": {
+        "field": "dialect",
+        "value": "dsmr"
+       }
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.70.",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "tcp"
+       }
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "Leave blank for the device type's usual port.",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "tcp"
+       }
+      },
+      {
+       "key": "topic",
+       "label": "MQTT topic",
+       "kind": "text",
+       "required": true,
+       "help": "Enter the exact topic for raw telegrams on the hub's MQTT broker.",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "mqtt"
+       }
       },
       {
        "key": "token",

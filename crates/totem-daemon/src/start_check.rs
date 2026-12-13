@@ -85,6 +85,7 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
             vec![
                 s::power_schema(),
                 s::energy_schema(),
+                s::energy_price_schema(),
                 s::energy_summary_schema(),
                 s::energy_summary_request_schema(),
             ]

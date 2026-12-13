@@ -8,7 +8,7 @@
 
 use totem_core::{CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait, TraitSpec};
 
-/// The 24 hub-registered standard traits: name, whether it takes requests, whether a request
+/// The 25 hub-registered standard traits: name, whether it takes requests, whether a request
 /// moves something physical and takes time. Kept exact for hub descriptor table parity.
 pub const STANDARD_TRAITS: &[TraitSpec] = &[
     TraitSpec::new("switch", true, false),
@@ -34,10 +34,11 @@ pub const STANDARD_TRAITS: &[TraitSpec] = &[
     TraitSpec::new("co", false, false),
     TraitSpec::new("power", false, false),
     TraitSpec::new("energy", false, false),
+    TraitSpec::new("energy_price", false, false),
     TraitSpec::new("battery", false, false),
 ];
 
-/// Generic and stateless plugin traits beyond the 24 fixed hub device traits:
+/// Generic and stateless plugin traits beyond the 25 fixed hub device traits:
 /// - `number`: generic writable numeric parameter (accepts requests, non-actuating).
 /// - `select`: generic writable discrete choice (accepts requests, non-actuating).
 /// - `button`: stateless momentary press event (read-only, non-retained, never deduplicated).
@@ -72,6 +73,7 @@ pub const ALL_TRAITS: &[TraitSpec] = &[
     TraitSpec::new("co", false, false),
     TraitSpec::new("power", false, false),
     TraitSpec::new("energy", false, false),
+    TraitSpec::new("energy_price", false, false),
     TraitSpec::new("battery", false, false),
     TraitSpec::new("number", true, false),
     TraitSpec::new("select", true, false),
