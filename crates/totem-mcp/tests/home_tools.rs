@@ -1,8 +1,6 @@
 //! The home tools (`list_devices`, `control_device`, `list_approvals`, ...) against a real
-//! hub API. The point of these tests is that rewording the tools changed no policy: a
-//! critical change asked for through MCP still waits for a person's approval, is marked as
-//! coming from an assistant, and the assistant can neither see the approval's binding
-//! details nor approve it itself.
+//! hub API. An assistant cannot act on a Critical target, even with an Ask.
+//! An ordinary Ask still needs a person and never exposes approval bindings.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +11,7 @@ use tokio::sync::mpsc;
 use totem_client::TotemClient;
 use totem_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
-    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, Schema,
+    Path, PathGlob, PrincipalId, Route, RouteFilter, SafetyClass, Schema,
     SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 use totem_mcp::McpServer;
@@ -151,12 +149,11 @@ async fn start_home() -> Home {
 }
 
 impl Home {
-    /// An assistant that may see everything and turn the lamp on, and whose door changes
-    /// need a person's approval.
+    /// Even a pinned grant on the door cannot override the assistant ceiling.
     fn assistant(&self, door_effect: GrantEffect) -> McpServer {
         let agent = PrincipalId::new("/principals/assistant").unwrap();
         let grants = self.bus.grants();
-        grants.register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        grants.register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
         grants
             .add_grant(grant(&agent, BusAction::Receive, GrantTarget::PathGlob(PathGlob::any()), GrantEffect::Allow))
             .unwrap();
@@ -206,14 +203,14 @@ async fn next_request(home: &mut Home) -> (String, Value, Origin) {
 }
 
 #[tokio::test]
-async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
+async fn the_hub_refuses_a_critical_ask_and_holds_an_ordinary_one_for_the_owner() {
     let mut home = start_home().await;
     let assistant = home.assistant(GrantEffect::Ask);
 
     // The assistant finds the door by the name people use.
-    let (is_error, devices) = call(&assistant, "list_devices", json!({})).await;
+    let (is_error, devices) = call(&assistant, "list_devices", json!({"include_actions":true})).await;
     assert!(!is_error, "{devices}");
-    let door = devices["devices"]
+    let door = devices["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -221,7 +218,7 @@ async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
         .expect("the door is listed")
         .clone();
     assert_eq!(door["state"], json!("Locked"));
-    assert_eq!(door["can"], json!(["lock", "unlock"]));
+    assert_eq!(door["can"], json!([]));
 
     let (is_error, asked) = call(
         &assistant,
@@ -229,24 +226,35 @@ async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
         json!({ "device": "front door", "action": "unlock" }),
     )
     .await;
+    assert!(is_error, "{asked}");
+    assert_eq!(asked["status"], "denied");
+    assert_eq!(home.bus.pending_ask_count(), 0);
+    assert!(home.received.try_recv().is_err());
+
+    home.bus.grants().add_grant(grant(
+        &PrincipalId::new("/principals/assistant").unwrap(), BusAction::Request,
+        GrantTarget::Thing(home.lamp), GrantEffect::Ask,
+    )).unwrap();
+    let (is_error, asked) = call(&assistant, "control_device",
+        json!({"device": "ceiling lamp", "action":"turn_on"})).await;
     assert!(!is_error, "{asked}");
     assert_eq!(asked["status"], json!("pending_approval"));
     let approval_id = asked["approval_id"].as_str().unwrap().to_owned();
     let summary = asked["summary"].as_str().unwrap();
-    assert!(summary.starts_with("Unlocking Front Door needs a person's approval"), "{summary}");
+    assert!(summary.starts_with("Turning on Ceiling Lamp needs a person's approval"), "{summary}");
     for secret in ["correlation_id", "payload_hash", "approve_command"] {
         assert!(asked.get(secret).is_none(), "{secret} must never reach the assistant: {asked}");
     }
 
     // Nothing happened yet.
-    assert!(home.received.try_recv().is_err(), "the door must not move before approval");
+    assert!(home.received.try_recv().is_err(), "the lamp must not change before approval");
 
     // The assistant can see that it is waiting, in words, without what answering needs.
-    let (_, waiting) = call(&assistant, "list_approvals", json!({})).await;
-    let entry = &waiting["approvals"][0];
+    let (_, waiting) = call(&assistant, "home_status", json!({})).await;
+    let entry = &waiting["pending_approvals"][0];
     assert_eq!(entry["approval_id"], json!(approval_id));
-    assert_eq!(entry["change"], json!("Unlock"));
-    assert_eq!(entry["device"], json!("Front Door"));
+    assert_eq!(entry["change"], json!("Turn on"));
+    assert_eq!(entry["device"], json!("Ceiling Lamp"));
     let raw = waiting.to_string();
     for secret in ["correlation_id", "payload_hash", "expires_at", "\"payload\""] {
         assert!(!raw.contains(secret), "{secret} leaked: {raw}");
@@ -274,14 +282,14 @@ async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
         .iter()
         .find(|a| a.id.to_string() == approval_id)
         .expect("the person sees the approval");
-    assert_eq!(pending.change.as_deref(), Some("Unlock"));
-    assert_eq!(pending.payload, Some(json!({"locked": false})));
+    assert_eq!(pending.change.as_deref(), Some("Turn on"));
+    assert_eq!(pending.payload, Some(json!({"on": true})));
     person.answer_approval(pending, true, None).await.unwrap();
 
-    // Only now does the door get the request, marked as coming from an assistant.
+    // Only now does the lamp get the request, marked as coming from an assistant.
     let (path, payload, origin) = next_request(&mut home).await;
-    assert_eq!(path, DOOR);
-    assert_eq!(payload, json!({"locked": false}));
+    assert_eq!(path, LAMP);
+    assert_eq!(payload, json!({"on": true}));
     assert_eq!(origin, Origin::LlmDerived);
 }
 
@@ -325,12 +333,12 @@ async fn ordinary_changes_go_straight_through_and_mistakes_read_as_words() {
     assert_eq!(unknown["status"], json!("unknown_device"));
     let (is_error, wrong) = call(&assistant, "control_device", json!({ "device": "front door", "action": "set_brightness", "value": 40 })).await;
     assert!(is_error);
-    assert_eq!(wrong["message"], json!("Front Door can't change brightness. It can: lock, unlock."));
+    assert_eq!(wrong["message"], json!("Front Door can't change brightness."));
 
-    let (is_error, rooms) = call(&assistant, "list_rooms", json!({})).await;
+    let (is_error, rooms) = call(&assistant, "home_status", json!({})).await;
     assert!(!is_error);
     assert_eq!(rooms["rooms"].as_array().unwrap().len(), 2, "{rooms}");
-    let (_, status) = call(&assistant, "hub_status", json!({})).await;
+    let (_, status) = call(&assistant, "home_status", json!({})).await;
     assert_eq!(status["hub"]["name"], json!("Totem"));
 }
 
@@ -338,6 +346,10 @@ async fn ordinary_changes_go_straight_through_and_mistakes_read_as_words() {
 async fn instructions_and_tool_list_speak_the_homes_language() {
     let home = start_home().await;
     let assistant = home.assistant(GrantEffect::Ask);
+    for name in ["hub_status","list_rooms","list_approvals"] {
+        let raw = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name}}).to_string();
+        assert_eq!(assistant.handle_raw_message(&raw).await.unwrap().error.unwrap().code,-32602);
+    }
     let init = assistant
         .handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         .await
@@ -356,4 +368,134 @@ async fn instructions_and_tool_list_speak_the_homes_language() {
     for word in ["EventBus", "Grant", "principal", "Thing", "Fact", "taint", "\u{2014}", "\u{00B7}"] {
         assert!(!all.contains(word), "{word} in: {all}");
     }
+}
+
+#[tokio::test]
+async fn privileged_and_unknown_sessions_fail_closed_and_raw_dispatch_requires_opt_in() {
+    let home = start_home().await;
+    let unclassified = McpServer::new(&home.url, &home.root_token);
+    for method in ["initialize", "server/discover", "tools/list", "resources/list"] {
+        let raw = json!({"jsonrpc":"2.0","id":1,"method":method}).to_string();
+        assert!(unclassified.handle_raw_message(&raw).await.unwrap().error.is_some());
+    }
+    let assistant = home.assistant(GrantEffect::Allow);
+    for name in ["send_device_request", "totem_send_request", "publish_event", "totem_emit_event",
+        "list_technical_paths", "show_my_access", "totem_get_grants"] {
+        let raw = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":{"path":LAMP,"schema":"switch@1","payload":{"on":true}}}}).to_string();
+        assert_eq!(assistant.handle_raw_message(&raw).await.unwrap().error.unwrap().code, -32602);
+    }
+}
+
+#[test]
+fn developer_modes_require_literal_loopback() {
+    for url in ["http://localhost:8787", "https://192.0.2.1", "http://127.0.0.1.example"] {
+        for (privileged, raw) in [(true,false), (false,true), (true,true)] {
+            assert!(McpServer::stdio(url.into(), "test".into(), privileged, raw).is_err());
+        }
+    }
+    assert!(McpServer::stdio("http://[::1]:8787".into(), "test".into(), true, true).is_ok());
+}
+
+/// Count the serialized JSON-RPC frame, including escaped text, at four UTF-8
+/// bytes per estimated token (rounded up). No network tokenizer or wall clock.
+fn estimate(frame: &totem_mcp::JsonRpcResponse) -> usize {
+    serde_json::to_vec(frame).unwrap().len().div_ceil(4)
+}
+
+#[tokio::test]
+async fn compact_discovery_budget_and_stable_pages() {
+    let home = start_home().await;
+    let owner = PrincipalId::new("/adapters/demo").unwrap();
+    for i in 0..198 {
+        let path = p(&format!("/home/room-{}/lamp-{i}", i % 16));
+        home.bus.paths().register_owned(path, vec![schema("switch@1")], vec![schema("switch@1")], owner.clone()).unwrap();
+    }
+    let assistant = home.assistant(GrantEffect::Deny);
+    let catalog = assistant.handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await.unwrap();
+    let page = assistant.handle_raw_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_devices","arguments":{}}}"#).await.unwrap();
+    eprintln!("catalog={} bytes ({} estimated tokens), 200 devices={} bytes ({} estimated tokens)",
+        serde_json::to_vec(&catalog).unwrap().len(), estimate(&catalog), serde_json::to_vec(&page).unwrap().len(), estimate(&page));
+    assert!(estimate(&catalog) < 1350 && estimate(&page) < 1500);
+    let mut body: Value = serde_json::from_str(page.result.unwrap()["content"][0]["text"].as_str().unwrap()).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    loop {
+        assert_eq!(body["total_matched"], 200);
+        for row in body["items"].as_array().unwrap() {
+            assert!(row.get("can").is_none() && row.get("details").is_none());
+            assert!(ids.insert(row["id"].as_str().unwrap().to_owned()));
+        }
+        let Some(cursor) = body.get("next_cursor") else {break};
+        body = call(&assistant, "list_devices", json!({"cursor":cursor})).await.1;
+    }
+    assert_eq!(ids.len(),200);
+    assert_eq!(call(&assistant, "list_devices", json!({"cursor":"not-a-page"})).await.1["code"],"invalid_cursor");
+    let one = call(&assistant,"list_devices",json!({"query":"ceiling","kind":"switch","room":"Living Room",
+        "has_issue":false,"overridden":false,"available":true,"hazard":"normal","limit":0,"include_actions":true})).await.1;
+    assert_eq!(one["total_matched"],1,"{one}");
+    assert_eq!(one["items"][0]["id"],json!(home.lamp.id));
+    let device = call(&assistant,"get_device",json!({"device":home.lamp.id})).await.1;
+    assert_eq!(device["attributes"]["on"],false);
+    assert!(device["capabilities"].as_array().unwrap().iter().any(|c|c["action"]=="turn_on" && c["gate"]=="allow"));
+}
+#[tokio::test]
+async fn preview_is_pure_and_the_hub_coalesces_retries() {
+    let mut home = start_home().await;
+    let agent = home.assistant(GrantEffect::Allow);
+    let args = json!({"device":"ceiling lamp","action":"turn_on","idempotency_key":"one-change"});
+    let mut preview = args.clone();
+    preview["dry_run"] = json!(true);
+    let (bad,body) = call(&agent,"control_device",preview).await;
+    assert!(!bad,"{body}");
+    assert_eq!(body["outcome"],"dry_run_preview");
+    assert!(home.received.try_recv().is_err());
+    let (first,second) = tokio::join!(call(&agent,"control_device",args.clone()),call(&agent,"control_device",args.clone()));
+    for (bad, result) in [first,second] {
+        assert!(!bad,"{result}");
+        assert!(matches!(result["outcome"].as_str(),Some("applied"|"in_flight")),"{result}");
+    }
+    let (_, payload, origin) = next_request(&mut home).await;
+    assert_eq!(origin,Origin::LlmDerived);
+    assert_eq!(payload, body["would_apply"][0]["payload"]);
+    let mut conflict = args;
+    conflict["action"] = json!("turn_off");
+    let (failed,problem) = call(&agent,"control_device",conflict).await;
+    assert!(failed,"{problem}");
+    assert_eq!(problem["status"],"idempotency_conflict");
+    assert!(home.received.try_recv().is_err());
+    let replay = call(&agent,"control_device",json!({"device":"ceiling lamp","action":"turn_on","idempotency_key":"one-change"})).await;
+    assert_eq!(replay.1["outcome"],"applied");
+    assert!(home.received.try_recv().is_err());
+    home.bus.protect_load(home.lamp,true).unwrap();
+    for dry_run in [true,false] {
+        let (_,refusal) = call(&agent,"control_device",json!({"device":"ceiling lamp","action":"turn_off","dry_run":dry_run})).await;
+        assert_eq!(refusal["reason"],"protected_load_requires_approval","{refusal}");
+    }
+    let (_,detail) = call(&agent,"get_device",json!({"device":LAMP})).await;
+    assert_eq!(detail["hazard"],"protected_load");
+    assert_eq!(detail["can"],json!([]));
+    assert!(detail["capabilities"].as_array().is_some_and(|caps|!caps.is_empty() && caps.iter().all(|c| c["gate"]=="ask")));
+    let (_,critical) = call(&agent,"get_device",json!({"device":DOOR})).await;
+    assert_eq!(critical["capabilities"],json!([]));
+    assert_eq!(home.bus.pending_ask_count(),0);
+    assert!(home.received.try_recv().is_err());
+}
+#[tokio::test]
+async fn health_digest_and_issues_use_only_visible_telemetry() {
+    let home = start_home().await;
+    let owner = PrincipalId::new("/adapters/demo").unwrap();
+    home.bus.schemas().register(Schema::new(schema("battery@1"),json!({})).with_retained(true)).unwrap();
+    for (path,level,signal) in [("/home/den/meter",14,100),("/home/hall/relay",80,24)] {
+        let thing = home.bus.paths().register_owned(p(path), vec![schema("battery@1")],vec![],owner.clone()).unwrap();
+        home.bus.grants().add_grant(grant(&owner,BusAction::Emit,GrantTarget::Thing(thing),GrantEffect::Allow)).unwrap();
+        home.bus.emit(Event::fact(thing,p(path),schema("battery@1"),json!({"level":level,"lqi":signal}),owner.clone(),Origin::Adapter)).unwrap();
+    }
+    let assistant = home.assistant(GrantEffect::Deny);
+    let (_,status) = call(&assistant,"home_status",json!({})).await;
+    assert_eq!(status["issues"]["low_battery"][0]["battery_percent"].as_f64(),Some(14.0),"{status}");
+    assert_eq!(status["issues"]["weak_links"][0]["lqi"],24);
+    let (_,page) = call(&assistant,"list_devices",json!({"has_issue":true})).await;
+    assert_eq!(page["total_matched"],2);
+    let (_,detail) = call(&assistant,"get_device",json!({"device":"/home/hall/relay"})).await;
+    assert_eq!(detail["health"]["lqi"],24);
 }

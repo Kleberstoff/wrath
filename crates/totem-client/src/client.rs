@@ -346,6 +346,23 @@ impl TotemClient {
 
     /// Creates a client from a fully specified [`TotemClientConfig`].
     pub fn from_config(config: TotemClientConfig) -> Result<Self, ClientError> {
+        Self::build_http(config, None)
+    }
+
+    /// Pin all REST and SSE operations to the hub's agent ceiling. A literal
+    /// loopback address (never a DNS result) is mandatory for local development.
+    pub fn agent_session(base_url: &str, token: String, privileged_dev: bool, raw_bus: bool) -> Result<Self, ClientError> {
+        let config = TotemClientConfig::new(base_url)?.with_token(token)?;
+        if (privileged_dev || raw_bus) && !config.base_url.host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
+        {
+            return Err(ClientError::Decode("Developer options require a literal loopback hub address.".into()));
+        }
+        Self::build_http(config, Some(if privileged_dev { totem_protocol::AGENT_DEV_SESSION } else { "required" }))
+    }
+
+    fn build_http(config: TotemClientConfig, agent: Option<&'static str>) -> Result<Self, ClientError> {
         // Re-validate: a `TotemClientConfig` can be built field-by-field by callers.
         validate_parsed_base_url(&config.base_url)?;
         let base_str = normalize_base_url(&config.base_url);
@@ -364,7 +381,12 @@ impl TotemClient {
         let max_sse_line_bytes = config.max_sse_line_bytes.max(MIN_CONFIGURED_SSE_BYTES);
         let max_sse_frame_bytes = config.max_sse_frame_bytes.max(MIN_CONFIGURED_SSE_BYTES);
 
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(mode) = agent {
+            headers.insert(totem_protocol::AGENT_SESSION_HEADER, reqwest::header::HeaderValue::from_static(mode));
+        }
         let http = Client::builder()
+            .default_headers(headers)
             .connect_timeout(connect_timeout)
             // Never follow redirects: an HTTP 3xx from a malicious or compromised
             // endpoint must not replay the Bearer capability token to another origin.
@@ -526,6 +548,18 @@ impl TotemClient {
         self.get_public_json("/v1/openapi.json").await
     }
 
+    /// Fetch the visible inventory and the hub's current command gates together.
+    pub async fn device_policies(&self) -> Result<DevicesResponse, ClientError> {
+        let resp = self.http.get(self.endpoint("/v1/devices"))
+            .query(&[("policy", true)]).bearer_auth(self.require_token()?).timeout(self.request_timeout).send().await?;
+        self.parse_json_response(resp).await
+    }
+
+    pub async fn preview_request(&self, req: &SubmitRequestBody)
+        -> Result<totem_protocol::safety::ActuationPlan, ClientError> {
+        self.post_json("/v1/requests/preview", req).await
+    }
+
     /// Calls `GET /v1/paths`.
     pub async fn list_paths(&self) -> Result<PathsResponse, ClientError> {
         self.get_json("/v1/paths").await
@@ -554,17 +588,26 @@ impl TotemClient {
         &self,
         req: &SubmitRequestBody,
     ) -> Result<RequestResponse, ClientError> {
+        self.send_bound_request(req,None,None).await
+    }
+
+    /// Bind a change to the inventoried device and optionally coalesce retries.
+    pub async fn send_bound_request(&self, req: &SubmitRequestBody, expected: Option<Uuid>, key: Option<&str>)
+        -> Result<RequestResponse, ClientError> {
         let token = self.require_token()?;
         let mut clamped = req.clone();
         clamped.deadline_ms = clamp_deadline_ms(clamped.deadline_ms);
         let http_timeout =
             Duration::from_millis(clamped.deadline_ms).saturating_add(self.request_deadline_grace);
-        let resp = self
+        let mut request = self
             .http
             .post(self.endpoint("/v1/requests"))
             .bearer_auth(token)
             .timeout(http_timeout)
-            .json(&clamped)
+            .json(&clamped);
+        if let Some(id) = expected { request = request.header(totem_protocol::EXPECTED_DEVICE,id.to_string()); }
+        if let Some(key) = key { request = request.header(totem_protocol::IDEMPOTENCY_KEY,key); }
+        let resp = request
             .send()
             .await?;
         self.parse_json_response(resp).await
@@ -1158,6 +1201,10 @@ mod tests {
             schemas: Vec::new(),
         };
         let grants = GrantsResponse {
+            role: None,
+            kind: None,
+            subscriber_class: None,
+            critical_rule: None,
             principal: PrincipalId::new("/agents/test").unwrap(),
             grant_epoch: GrantEpoch(7),
             grants: Vec::new(),

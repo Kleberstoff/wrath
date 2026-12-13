@@ -24,7 +24,7 @@ use totem_protocol::{
     RemovedRoomResponse, RenameRoomRequest, Room, RoomResponse,
 };
 use totem_routines::rooms::{self, HomeLayout, LayoutError};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::integration_admin::AdminError;
@@ -37,6 +37,10 @@ pub trait RoomsStore: Send + Sync {
     async fn load(&self) -> Result<HomeLayout, String>;
     /// Keeps `layout` (and tells clients it changed). `by` is who changed it.
     async fn save(&self, layout: HomeLayout, by: &PrincipalId) -> Result<(), String>;
+    /// Persist the owner's assignment and install it on the same running hub.
+    async fn protect_load(&self, _id: totem_core::ThingId, _protect: bool) -> Result<(), String> {
+        Err("load assignments unavailable".into())
+    }
     /// Whether the member `principal` may change rooms. The hub's own token always may.
     async fn may_change(&self, principal: &PrincipalId) -> bool;
     /// The folder the rooms are kept in, named when a change cannot be kept there.
@@ -69,6 +73,7 @@ pub(crate) fn routes() -> Router<AppState> {
             patch(handle_rename_room).delete(handle_delete_room),
         )
         .route("/v1/devices/{id}/room", put(handle_set_device_room))
+        .route("/v1/devices/{id}/protected-load", put(handle_protect_load))
         .route("/v1/devices/{id}", patch(handle_rename_device))
 }
 
@@ -92,6 +97,7 @@ enum Change {
     Delete(String),
     Move(String, DeviceRoomRequest),
     Name(String, DeviceNameRequest),
+    Protection(Uuid, bool),
 }
 
 fn unknown_room() -> AdminError {
@@ -182,13 +188,15 @@ enum Request {
 pub struct RoomsActor {
     pub(crate) store: Arc<dyn RoomsStore>,
     changes: mpsc::Sender<Request>,
+    layout: watch::Receiver<()>,
 }
 
 impl RoomsActor {
     /// The task drains committed edits when the last handle goes away.
     pub fn start(store: Arc<dyn RoomsStore>) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let (changes, mut rx) = mpsc::channel::<Request>(32);
-        let actor = Arc::new(Self { store: store.clone(), changes });
+        let (saved, layout) = watch::channel(());
+        let actor = Arc::new(Self { store: store.clone(), changes, layout });
         let task = tokio::spawn(async move {
             while let Some(request) = rx.recv().await {
                 let (edit, mut reply) = match request {
@@ -196,11 +204,17 @@ impl RoomsActor {
                     Request::Forget(paths, reply) => {
                         // The devices are already unmounted. Finish cleanup even
                         // if the client that requested removal disconnected.
-                        let _ = reply.send(forget(&*store, paths).await);
+                        let _ = reply.send(forget(&*store, paths, &saved).await);
                         continue;
                     }
                 };
                 let (session, change) = *edit;
+                if let Change::Protection(id, protect) = change {
+                    if !reply.is_closed() {
+                        let _ = reply.send(protect_load(&*store, &session, id, protect).await);
+                    }
+                    continue;
+                }
                 // Cancel queued edits and reads, but never abandon a save: the store
                 // may already be writing on another thread when the caller leaves.
                 let prepared = tokio::select! {
@@ -212,7 +226,10 @@ impl RoomsActor {
                     Err(error) => error,
                     Ok(_) if reply.is_closed() => continue,
                     Ok((layout, response)) => match store.save(layout, session.principal()).await {
-                        Ok(()) => response,
+                        Ok(()) => {
+                            saved.send_replace(());
+                            response
+                        }
                         Err(err) => refused(&err, &*store).await.into_response(),
                     },
                 };
@@ -220,6 +237,13 @@ impl RoomsActor {
             }
         });
         (actor, task)
+    }
+
+    /// Coalesce committed edits without publishing paths or names outside their scope.
+    pub(crate) fn watch_layout(&self) -> watch::Receiver<()> {
+        let mut changes = self.layout.clone();
+        changes.mark_unchanged();
+        changes
     }
 
     /// Remove the names and room assignments of devices the hub unmounted.
@@ -233,7 +257,7 @@ impl RoomsActor {
     }
 }
 
-async fn forget(store: &dyn RoomsStore, paths: Vec<totem_core::Path>) -> Result<(), String> {
+async fn forget(store: &dyn RoomsStore, paths: Vec<totem_core::Path>, saved: &watch::Sender<()>) -> Result<(), String> {
     let mut layout = store.load().await?;
     let mut changed = false;
     for path in paths {
@@ -242,6 +266,7 @@ async fn forget(store: &dyn RoomsStore, paths: Vec<totem_core::Path>) -> Result<
     }
     if changed {
         store.save(layout, &PrincipalId::root()).await?;
+        saved.send_replace(());
     }
     Ok(())
 }
@@ -278,6 +303,40 @@ async fn handle_delete_room(
     State(state): State<AppState>, headers: HeaderMap, ApiPath(id): ApiPath<String>,
 ) -> impl IntoResponse {
     submit(state, headers, Change::Delete(id)).await
+}
+
+async fn handle_protect_load(
+    State(state): State<AppState>, headers: HeaderMap,
+    ApiPath(id): ApiPath<Uuid>, ApiJson(body): ApiJson<totem_protocol::SetProtectedLoad>,
+) -> impl IntoResponse {
+    submit(state, headers, Change::Protection(id, body.protected)).await
+}
+
+async fn protect_load(store: &dyn RoomsStore, session: &PrincipalSession, id: Uuid, protect: bool) -> Response {
+    use totem_core::{CriticalRule, PrincipalKind, SubscriberClass};
+    if !matches!(session.classification(), Ok((PrincipalKind::Human,
+        SubscriberClass::Standard, Some(CriticalRule::Owner)))) {
+        return AdminError::new(StatusCode::FORBIDDEN, "not_allowed",
+            "Only a household owner can change load protection.").into_response();
+    }
+    let Ok(records) = session.list_paths() else { return unknown_device().into_response() };
+    let Some(target) = records.iter().find(|r| r.thing_id.id == id) else {
+        return unknown_device().into_response();
+    };
+    if !target.schemas_accepted.iter().any(|schema| session.may_receive(target, schema))
+        || session.thing_safety(target.thing_id).is_none_or(|(hazard, _)|
+            hazard == totem_core::safety::HazardClass::Critical) {
+        return AdminError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field",
+            "Choose a controllable device that is not already critical.").into_response();
+    }
+    match store.protect_load(target.thing_id, protect).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "could not keep load protection");
+            AdminError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept",
+                "Load protection could not be saved. Check the hub storage.").into_response()
+        }
+    }
 }
 
 async fn handle_set_device_room(
@@ -317,11 +376,12 @@ async fn prepare(
         Ok(layout) => layout,
         Err(err) => return Err(refused(&err, store).await.into_response()),
     };
-    let devices = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?;
+    let (devices, _) = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?;
     let placements: Vec<_> = devices.iter().map(crate::devices::placement_of).collect();
     let listed = rooms::list_rooms(&layout, &placements);
     let room_error = |err| layout_error(err, "room").into_response();
     let response = match change {
+        Change::Protection(..) => unreachable!("handled by the household writer"),
         Change::Create(name) => {
             let room = rooms::create_room(&mut layout, &listed, &name).map_err(room_error)?;
             let room = Room { id: room.id, name: room.name, device_count: 0 };
@@ -351,7 +411,7 @@ async fn prepare(
             } else if let Change::Move(_, body) = change {
                 rooms::assign_room(&mut layout, &listed, path, body.room.flatten().as_deref()).map_err(room_error)?;
             }
-            let device = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?
+            let device = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?.0
                 .into_iter().find(|d| d.path.as_str() == path).ok_or_else(unknown)?;
             Json(DeviceResponse { device }).into_response()
         }

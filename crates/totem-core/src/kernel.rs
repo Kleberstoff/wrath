@@ -40,6 +40,7 @@ use crate::grant::{
 };
 use crate::path::{KnownThing, Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{Route, RouteFilter, RouteId, RouteRole};
+use crate::safety::{ActuationInputs, ActuationPlan, HazardClass, SafetyState};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
 /// Upper bound on any single request deadline to prevent arithmetic overflow (H5).
@@ -866,6 +867,7 @@ impl SchemaLookup for KernelSchemaState {
 /// Authoritative registration of a principal's kind and fixed subscriber class (C3, C4, C5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrincipalMeta {
+    pub role: Option<crate::household::PrincipalRole>,
     pub kind: PrincipalKind,
     pub subscriber_class: SubscriberClass,
 }
@@ -994,6 +996,7 @@ impl KernelGrantState {
         principals.insert(
             PrincipalId::root(),
             PrincipalMeta {
+                role: None,
                 kind: PrincipalKind::Human,
                 subscriber_class: SubscriberClass::Standard,
             },
@@ -1037,6 +1040,12 @@ impl KernelGrantState {
                 list.retain(|indexed| !ids.contains(&indexed.grant.id));
             }
         }
+        // A long-lived parent can be delegated repeatedly. Discard links
+        // to children that were revoked independently of the parent.
+        self.derived_grants.retain(|_, children| {
+            children.retain(|child| !ids.contains(child));
+            !children.is_empty()
+        });
         // Drop principals that no longer hold any grant so a long-lived table cannot
         // accumulate one empty entry per churned principal.
         self.by_principal.retain(|_, list| !list.is_empty());
@@ -1074,11 +1083,24 @@ impl KernelGrantState {
         self.principals.insert(
             principal.clone(),
             PrincipalMeta {
+                role: None,
                 kind,
                 subscriber_class: fixed_class,
             },
         );
         self.epochs.entry(principal).or_insert(GrantEpoch(1));
+    }
+
+    pub fn register_household(&mut self, principal: PrincipalId, role: crate::household::PrincipalRole) {
+        self.register_principal(principal.clone(), role.principal_kind(), role.subscriber_class());
+        if let Some(meta) = self.principals.get_mut(&principal) {
+            meta.role = Some(role);
+        }
+        self.set_critical_rule(principal, role.critical_rule());
+    }
+
+    pub fn household_role(&self, principal: &PrincipalId) -> Option<crate::household::PrincipalRole> {
+        self.principals.get(principal)?.role
     }
 
     /// Returns the registered kind for `principal`, defaulting fail-safely to
@@ -1720,6 +1742,17 @@ impl KernelGrantState {
             return (GrantDecision::Deny(DenyReason::EphemeralRestricted), Vec::new());
         }
 
+        let agent = self.principal_kind(req.principal) == PrincipalKind::LlmAgent;
+        if agent && matches!(req.action, BusAction::Approve | BusAction::Mount
+            | BusAction::RegisterSchema | BusAction::Spawn)
+        {
+            return (GrantDecision::Deny(DenyReason::AgentCeiling), Vec::new());
+        }
+
+        // A broad home read is never authority to inspect system status.
+        // Audit events at /system/bus retain their separate grant rules.
+        let mut needs_status_grant = agent && req.action == BusAction::Receive && system_status_path(req.path);
+
         // A principal that must ask before it acts on a Critical Thing, or may never act on one,
         // never answers an approval: otherwise it could allow what it was told to ask for.
         let protected_rule = self.protected_rules.get(req.principal).copied();
@@ -1733,7 +1766,7 @@ impl KernelGrantState {
         // one by another is decided the same way for both).
         let on_critical = req.action == BusAction::Request
             && (req.schema_safety == SafetyClass::Critical || self.is_protected_kind(req.schema));
-        if on_critical && protected_rule == Some(CriticalRule::Never) {
+        if on_critical && (agent || protected_rule == Some(CriticalRule::Never)) {
             return (GrantDecision::Deny(DenyReason::CriticalRefused), Vec::new());
         }
 
@@ -1773,6 +1806,13 @@ impl KernelGrantState {
                 );
             }
 
+            if needs_status_grant && matches!(g.schema, SchemaPattern::Exact(_)) {
+                needs_status_grant = match &g.target {
+                    GrantTarget::Thing(_) | GrantTarget::ExactPath(_) => false,
+                    GrantTarget::PathGlob(glob) => !glob.as_str().starts_with("/system/"),
+                };
+            }
+
             // 3. M1: Combine restrictive constraints across ALL matching grants.
             combined_constraints = combined_constraints.intersect(&g.constraints);
             if g.constraints.deny_tainted_llm && tainted_blocker.is_none() {
@@ -1801,6 +1841,9 @@ impl KernelGrantState {
             };
         }
 
+        if needs_status_grant {
+            return (GrantDecision::Deny(DenyReason::AgentCeiling), Vec::new());
+        }
         // No matching non-Deny grant at all: default deny.
         let Some(winner) = winner else {
             return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
@@ -1820,6 +1863,14 @@ impl KernelGrantState {
         let rate_limits = rate_limits.unwrap_or_default();
 
         // Constraint check: deny_tainted_llm across ALL matching grants (Invariant 9, M1).
+        if req.action == BusAction::Request && req.provenance.tainted_by_external
+            && (agent || req.provenance.llm_derived)
+        {
+            return (
+                GrantDecision::Deny(DenyReason::TaintedLlmBlocked { grant_id: winner.id }),
+                Vec::new(),
+            );
+        }
         if let Some(grant_id) = tainted_blocker {
             if req.provenance.is_tainted_llm() {
                 return (
@@ -2257,9 +2308,13 @@ pub struct KernelCorrelationRing {
 }
 
 impl KernelCorrelationRing {
+    pub(crate) fn contains(&self, id: CorrelationId) -> bool {
+        self.seen.contains(&id)
+    }
+
     /// Returns `false` if `id` was already seen (duplicate correlation_id, H2).
     pub fn insert_unique(&mut self, id: CorrelationId) -> bool {
-        if self.seen.contains(&id) {
+        if self.contains(id) {
             return false;
         }
         if self.order.len() >= MAX_SEEN_CORRELATIONS {
@@ -2324,8 +2379,32 @@ impl KernelRateLimiter {
         limits: &[(PrincipalId, Uuid, RateLimit)],
         now_ns: u64,
     ) -> Result<(), u64> {
+        self.remaining(limits, now_ns)?;
+        // Phase 2: all passed -> prune and record `now_ns` in every matching bucket.
+        for (index, (owner, _grant_id, limit)) in limits.iter().enumerate() {
+            if limits[..index].iter().any(|(o, _, l)| o == owner && l == limit) {
+                continue;
+            }
+            let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
+            let entry = self.buckets.entry((owner.clone(), *limit)).or_default();
+            while let Some(&front) = entry.timestamps.front() {
+                if now_ns.saturating_sub(front) >= window_ns {
+                    entry.timestamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            entry.timestamps.push_back(now_ns);
+            entry.last_event = Some(now_ns);
+        }
+        Ok(())
+    }
+
+    /// Check the tightest live budget without creating or pruning buckets.
+    pub fn remaining(&self, limits: &[(PrincipalId, Uuid, RateLimit)], now_ns: u64) -> Result<Option<u32>, u64> {
+        let mut remaining = None;
         if limits.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         // Phase 1: decide WITHOUT mutating anything — no bucket is created and no expired
@@ -2362,6 +2441,8 @@ impl KernelRateLimiter {
                     .collect()
             });
 
+            let left = limit.max_events.saturating_sub(live.len() as u32);
+            remaining = Some(remaining.map_or(left, |n: u32| n.min(left)));
             if live.len() >= limit.max_events as usize {
                 let retry = live
                     .first()
@@ -2378,24 +2459,7 @@ impl KernelRateLimiter {
             return Err(retry_after_ms);
         }
 
-        // Phase 2: all passed -> prune and record `now_ns` in every matching bucket.
-        for (index, (owner, _grant_id, limit)) in limits.iter().enumerate() {
-            if limits[..index].iter().any(|(o, _, l)| o == owner && l == limit) {
-                continue;
-            }
-            let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
-            let entry = self.buckets.entry((owner.clone(), *limit)).or_default();
-            while let Some(&front) = entry.timestamps.front() {
-                if now_ns.saturating_sub(front) >= window_ns {
-                    entry.timestamps.pop_front();
-                } else {
-                    break;
-                }
-            }
-            entry.timestamps.push_back(now_ns);
-            entry.last_event = Some(now_ns);
-        }
-        Ok(())
+        Ok(remaining)
     }
 
     /// Returns the number of tracked buckets.
@@ -2835,11 +2899,38 @@ pub struct FanoutInputs<'a> {
 /// One route the pure fan-out decision selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryDecision {
+    subscriber_class: SubscriberClass,
     /// Index into the `routes` slice the decision was made over.
     pub route_index: usize,
     pub route_id: RouteId,
     /// Whether an accepted delivery counts as a request handler delivery (M4).
     pub counts_as_handler: bool,
+}
+
+fn system_status_path(path: &Path) -> bool {
+    let path = path.as_str();
+    path == "/system" || (path.starts_with("/system/") && path != "/system/bus")
+}
+
+/// Status explanations can include private endpoints. Project both live
+/// and retained deliveries before the event leaves the hub, never altering
+/// the original fact that an operator can inspect.
+fn subscriber_event(mut event: Arc<Event>, class: SubscriberClass) -> Arc<Event> {
+    if class == SubscriberClass::Agent && system_status_path(&event.path) {
+        let payload = &mut Arc::make_mut(&mut event).payload;
+        if let Some(fields) = payload.as_object_mut() {
+            fields.retain(|key, _| matches!(key.as_str(), "id" | "name" | "state" | "since_ms" | "retry_at_ms"));
+        } else {
+            *payload = serde_json::Value::Null;
+        }
+    }
+    event
+}
+
+impl DeliveryDecision {
+    pub(crate) fn project(&self, event: &Arc<Event>) -> Arc<Event> {
+        subscriber_event(Arc::clone(event), self.subscriber_class)
+    }
 }
 
 fn for_each_candidate<'a, E, I, F>(
@@ -2885,6 +2976,7 @@ fn for_each_candidate<'a, E, I, F>(
             continue;
         }
         on_delivery(DeliveryDecision {
+            subscriber_class: effective_class,
             route_index,
             route_id: route.id,
             // The LIVE effective class decides, so a principal re-registered as `Storage`
@@ -3074,7 +3166,7 @@ where
             mounted_at,
         ) {
             plan.deliveries.push(RetainedDelivery {
-                event: Arc::new(replayed),
+                event: subscriber_event(Arc::new(replayed), effective_class),
             });
         }
     }
@@ -3152,6 +3244,20 @@ pub struct EmitDecision {
     pub causality_record: CausalityRecord,
     /// Rate-limit buckets to enforce atomically before committing (M1, H1).
     pub rate_limits: Vec<(PrincipalId, Uuid, RateLimit)>,
+}
+
+impl EmitDecision {
+    /// Only the root report of the registered local owner can start a lease.
+    pub(crate) fn attest_physical_control(&mut self, kind: PrincipalKind, owner: Option<&PrincipalId>) -> Result<(), CoreError> {
+        if kind != PrincipalKind::Adapter || owner != Some(&self.event.emitter)
+            || !matches!(self.event.kind, EventKind::Fact) || self.event.causality.caused_by.is_some()
+            || self.event.provenance.llm_derived || self.event.provenance.tainted_by_external {
+            return Err(CoreError::Denied("only a local owner can report physical control".into()));
+        }
+        self.event.provenance.origin = Origin::PhysicalControl;
+        self.causality_record.provenance = self.event.provenance;
+        Ok(())
+    }
 }
 
 /// The stateless half of emit validation: everything that can be rejected without reading any
@@ -4129,6 +4235,7 @@ pub struct PendingRequest {
 /// A suspended `Ask`, as the pure core models it (Invariants 6 & 8, C3, H5, M5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAsk {
+    pub hazard: HazardClass,
     pub ask: GrantAskPayload,
     /// Whose per-principal request cap the resumed request counts against.
     pub charged_to: PrincipalId,
@@ -4246,6 +4353,10 @@ pub enum KernelInput {
     Unsubscribe { route_id: RouteId },
     /// Emit a `Fact` or `Response` event.
     Emit { event: Event },
+    /// Host-attested local report, distinct from an ordinary emit.
+    PhysicalControl { event: Event },
+    /// Raise an explicit approval for an Ask-gated change only.
+    RequestApproval { event: Event, reason: String },
     /// Submit a correlated `Request` event.
     Request { event: Event },
     /// Submit a correlated `Request` event that `actor` sends for the one who asked it
@@ -4284,6 +4395,7 @@ pub struct KernelState {
     pending_requests: BTreeMap<CorrelationId, PendingRequest>,
     pending_asks: BTreeMap<Uuid, PendingAsk>,
     rate_limiter: KernelRateLimiter,
+    changes: crate::settled::ChangeLedger,
     ids: IdGen,
     clock: MonotonicClock,
 }
@@ -4331,6 +4443,7 @@ impl KernelState {
             pending_requests: BTreeMap::new(),
             pending_asks: BTreeMap::new(),
             rate_limiter: KernelRateLimiter::default(),
+            changes: crate::settled::ChangeLedger::default(),
             ids,
             clock,
         }
@@ -4483,7 +4596,7 @@ impl KernelState {
         for decision in decisions {
             effects.push(KernelEffect::DeliverEvent {
                 route_id: decision.route_id,
-                event: Arc::clone(event),
+                event: decision.project(event),
             });
         }
         delivered
@@ -4593,9 +4706,39 @@ impl KernelState {
         }
     }
 
+    pub fn safety_mut(&mut self) -> &mut SafetyState {
+        &mut self.changes.safety
+    }
+
+    pub fn safety(&self) -> &SafetyState {
+        &self.changes.safety
+    }
+
+    fn critical(&self, name: &SchemaName) -> bool {
+        self.schemas.safety_class(name) == SafetyClass::Critical || self.grants.is_protected_kind(name)
+    }
+
+    fn actuation(&self, event: &Event, schema: &Schema, decision: &GrantDecision,
+        limits: &[(PrincipalId, Uuid, RateLimit)], now: DateTime<Utc>) -> ActuationPlan {
+        let intrinsic = match self.paths.get(event.thing_id) {
+            Some(record) if !self.critical(&event.schema) =>
+                HazardClass::intrinsic(&record, |name| self.critical(name)),
+            _ => HazardClass::Critical,
+        };
+        self.changes.safety.plan_actuation(ActuationInputs {
+            schema, intrinsic,
+            kind: self.grants.principal_kind(&event.emitter),
+            rule: self.grants.critical_rule(&event.emitter),
+            grant: decision, policy_active: self.grants.is_policy_active(),
+            budget: self.rate_limiter.remaining(limits, now_ns(now)),
+            now_ms: now_ns(now)/NANOS_PER_MS, expected: None,
+        }, event)
+    }
+
     fn step_emit(
         &mut self,
-        event: Event,
+        mut event: Event,
+        physical: bool,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
     ) -> Result<(), CoreError> {
@@ -4622,7 +4765,8 @@ impl KernelState {
         // Invariant 1: the owner-fact rule needs the Thing's registered owner, if any.
         let thing_owner = self.paths.owner_of(event.thing_id);
 
-        let decision = decide_emit(
+        self.changes.safety.mark_external(&mut event);
+        let mut decision = decide_emit(
             &self.grants,
             EmitInputs {
                 bus_id: &self.bus_id,
@@ -4639,6 +4783,9 @@ impl KernelState {
             event,
         )?;
 
+        if physical {
+            decision.attest_physical_control(emitter_kind, thing_owner.as_ref())?;
+        }
         // M1 & H1: Atomic rate-limit enforcement across ALL matching child + ancestor grants.
         if !decision.rate_limits.is_empty() {
             if let Err(retry_after_ms) = self
@@ -4649,6 +4796,10 @@ impl KernelState {
             }
         }
 
+        if matches!(decision.event.kind, EventKind::Fact) {
+            let hazard = if self.critical(&decision.event.schema) { HazardClass::Critical } else { HazardClass::Normal };
+            self.changes.report(&decision.event, hazard, now_ns(now)/NANOS_PER_MS)?;
+        }
         let event_id = decision.event.id;
         self.causality.record(event_id, decision.causality_record);
 
@@ -4731,6 +4882,7 @@ impl KernelState {
         &mut self,
         event: Event,
         deputy: Option<PrincipalId>,
+        approval_reason: Option<String>,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
     ) -> Result<(), CoreError> {
@@ -4845,21 +4997,22 @@ impl KernelState {
         }
         let (decision, rate_limits) = decide_request_grant(&self.grants, grant_inputs, &event);
 
-        match decision {
-            GrantDecision::Allow { .. } => {}
-            GrantDecision::Deny(reason) => {
-                self.emit_rejection(
-                    &event,
-                    correlation_id,
-                    RejectionReason::Denied {
-                        detail: reason.to_string(),
-                    },
-                    now,
-                    effects,
-                );
+        let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
+        match plan.admission(approval_reason.is_some()) {
+            Ok(false) => {}
+            Err(refusal) => {
+                let rejection = match decision {
+                    GrantDecision::Deny(reason) => RejectionReason::Denied { detail: reason.to_string() },
+                    _ => refusal.rejection(),
+                };
+                self.emit_rejection(&event, correlation_id, rejection, now, effects);
                 return Ok(());
             }
-            GrantDecision::Ask { reason, .. } => {
+            Ok(true) => {
+                let reason = approval_reason.unwrap_or_else(|| match decision {
+                    GrantDecision::Ask { reason, .. } => reason.to_string(),
+                    _ => "The owner must approve this protected change.".to_string(),
+                });
                 let deadline_ms = request_deadline_ms;
                 let approval_id = self.ids.next_uuid();
                 let ask = build_ask_payload(
@@ -4868,7 +5021,7 @@ impl KernelState {
                     correlation_id,
                     now,
                     deadline_ms,
-                    &reason.to_string(),
+                    &reason,
                 );
 
                 if same_change_waiting(self.pending_asks.values().map(|entry| &entry.ask), &ask) {
@@ -4891,6 +5044,7 @@ impl KernelState {
                 self.pending_asks.insert(
                     approval_id,
                     PendingAsk {
+                        hazard: plan.hazard,
                         ask: ask.clone(),
                         charged_to: charged_to.clone(),
                         request: event.clone(),
@@ -4928,6 +5082,7 @@ impl KernelState {
             withheld,
             schema_desc,
             rate_limits,
+            &plan,
             ask_expires_at(now, request_deadline_ms),
             now,
             effects,
@@ -4945,6 +5100,7 @@ impl KernelState {
         withheld: Option<WithheldHops>,
         schema_desc: Arc<Schema>,
         rate_limits: Vec<(PrincipalId, Uuid, RateLimit)>,
+        plan: &ActuationPlan,
         deadline_at: DateTime<Utc>,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
@@ -5021,6 +5177,7 @@ impl KernelState {
             &charged_to,
         );
         check_pending_request_cap(active_for_principal, &charged_to)?;
+        self.changes.dispatch(&event, &self.retained, plan, || self.ids.next_uuid())?;
         let asked = AskedOf {
             requester: event.emitter.clone(),
             handlers: handler_responders.clone(),
@@ -5059,7 +5216,7 @@ impl KernelState {
             }
             effects.push(KernelEffect::DeliverEvent {
                 route_id: decision.route_id,
-                event: Arc::clone(&dispatched),
+                event: decision.project(&dispatched),
             });
         }
 
@@ -5125,6 +5282,15 @@ impl KernelState {
             }
         };
 
+        let (decision, _) = decide_request_grant(&self.grants, RequestGrantInputs {
+            emitter_class, schema: &schema_desc,
+            thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path), now,
+        }, &event);
+        let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
+        if let Err(refusal) = plan.readmit(Some(pending.hazard)) {
+            self.emit_rejection(&event, correlation_id, refusal.rejection(), now, effects);
+            return;
+        }
         if let Err(err) = self.dispatch_request(
             event.clone(),
             pending.charged_to,
@@ -5133,6 +5299,7 @@ impl KernelState {
             pending.withheld,
             schema_desc,
             rate_limits,
+            &plan,
             pending.deadline_at,
             now,
             effects,
@@ -5189,6 +5356,12 @@ impl KernelState {
             &approval,
         )?;
 
+        if let Some(ask) = &ask_snapshot {
+            if self.changes.safety.hazard(ask.thing_id, HazardClass::Normal) == HazardClass::ProtectedLoad
+                && !approver.is_root() && self.grants.critical_rule(&approver) != Some(CriticalRule::Owner) {
+                return Err(CoreError::Denied("only the owner can approve a protected load".into()));
+            }
+        }
         // Verify the exact binding and consume atomically (single-use).
         let Some(entry) = self.pending_asks.get(&approval.approval_id) else {
             return Err(CoreError::ApprovalNotFound(approval.approval_id));
@@ -5526,13 +5699,20 @@ fn apply_input(
             state.routes.remove(&route_id);
         }
         KernelInput::Emit { event } => {
-            state.step_emit(event, now, effects)?;
+            state.step_emit(event, false, now, effects)?;
+        }
+        KernelInput::PhysicalControl { event } => {
+            state.step_emit(event, true, now, effects)?;
+        }
+        KernelInput::RequestApproval { event, reason } => {
+            crate::safety::validate_reason(&reason)?;
+            state.step_request(event, None, Some(reason), now, effects)?;
         }
         KernelInput::Request { event } => {
-            state.step_request(event, None, now, effects)?;
+            state.step_request(event, None, None, now, effects)?;
         }
         KernelInput::RequestForCaller { actor, event } => {
-            state.step_request(event, Some(actor), now, effects)?;
+            state.step_request(event, Some(actor), None, now, effects)?;
         }
         KernelInput::AllowActingForCallers { principal } => {
             state.grants.allow_acting_for_callers(principal);

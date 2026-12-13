@@ -306,7 +306,7 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
         .mint_principal(PrincipalId::new("/principals/assistant").unwrap(), PrincipalRole::Agent, "Assistant")
         .unwrap()
         .bearer_token;
-    let assistant = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+    let assistant = McpServer::stdio(url.clone(), token.clone(), false, true).unwrap();
 
     // What the assistant is told before it asks anything: never a name from the home, and
     // that names are data.
@@ -328,6 +328,8 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
     // Every tool, with input built from its own schema; every name only as data.
     let one = first.id.to_string();
     let calls: Vec<(&str, Value)> = vec![
+        ("home_status", json!({})),
+        ("get_device", json!({"device":one})),
         ("hub_status", json!({})),
         ("list_devices", json!({})),
         ("list_devices", json!({ "room": ROOM })),
@@ -369,5 +371,36 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
     for name in [ROOM, SCENE_NAME, ROUTINE_NAME] {
         assert!(seen.iter().any(|s| s == name), "{name:?} never reached the assistant as a value");
     }
+    // The daemon also publishes the complete layout internally. Only an
+    // anonymous directory invalidation may cross the agent's SSE boundary.
+    use totem_client::SseMessage;
+    use totem_protocol::{EventStreamQuery, StreamControl};
+    let agent = TotemClient::agent_session(&url, token, false, false).unwrap();
+    let mut stream = agent.watch_events(&EventStreamQuery {
+        include_retained: Some(false), ..Default::default()
+    }).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert!(matches!(stream.next_message().await,
+            Some(Ok(SseMessage::Control(StreamControl::Connected { .. })))));
+        for rename in [true, false] {
+            if rename {
+                owner.rename_device(&one, Some("Display Lamp")).await.unwrap();
+            } else {
+                owner.set_device_room(&one, None).await.unwrap();
+            }
+            loop {
+                match stream.next_message().await.unwrap().unwrap() {
+                    SseMessage::Control(StreamControl::DevicePolicyChanged { id }) => {
+                        assert!(id.is_none());
+                        break;
+                    }
+                    SseMessage::Event(frame) => assert_ne!(frame.event.schema.family(), "home.layout"),
+                    SseMessage::Control(StreamControl::Heartbeat { .. }) => {}
+                    _ => panic!("unexpected stream control during layout edit"),
+                }
+            }
+        }
+    }).await.unwrap();
+    drop(stream);
     daemon.shutdown().await.unwrap();
 }

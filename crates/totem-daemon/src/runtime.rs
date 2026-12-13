@@ -129,7 +129,7 @@ use totem_adapter_solar::{
 use totem_adapter_sonoff::{build_sonoff_adapter_with_vault, SonoffConfig};
 use totem_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use totem_adapter_state::{
-    restore_state_into_bus, PrincipalRecord, PrincipalRole, StartupRestoreReport, StateAdapter,
+    restore_state_into_bus, PrincipalRecord, PrincipalRole, RoleGrants, StartupRestoreReport, StateAdapter,
     StateConfig, StateStorage, StateStore,
 };
 use totem_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
@@ -159,7 +159,7 @@ use totem_adapter_zigbee::{
 };
 use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
-    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, DeliveryClass,
+    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, DeliveryClass,
     EgressRule, EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
     PrincipalId, PrincipalKind, Route, SafetyClass, SandboxCapability, SchemaName,
     SchemaPattern, SubscriberClass, Supervisor, ThingId,
@@ -1755,6 +1755,7 @@ impl DaemonRuntime {
                 let (rooms, layout) = crate::rooms::HubRooms::open(
                     Arc::clone(store),
                     Arc::clone(&state_store),
+                    Arc::clone(&bus),
                     admin_view.subscribe(),
                 );
                 start_guarded_root_adapter(
@@ -2251,25 +2252,10 @@ fn bootstrap_root_grants(bus: &Arc<EventBus>) -> Result<(), DaemonError> {
     let grants = bus.grants();
     // The owner's access, the same on every hub built on the core (the demo hub included).
     totem_core::household::grant_owner_access(grants)?;
-    // Every lock, garage door, cover, valve and the alarm is decided for people as a Critical
-    // Thing is, also one an integration reports under an everyday schema (a blind's `blind@1`).
-    grants.set_protected_kinds(totem_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS);
     // S1-01: root may still Request `setup.flow.step@1` and Receive the resulting
     // `setup.flow.state@1`, but it must never passively observe the ephemeral step itself.
     deny_setup_step_receive(grants.as_ref(), &PrincipalId::root())?;
     Ok(())
-}
-
-/// What a household role may do with locks, garage doors, covers, valves and the alarm.
-///
-/// Admins act like the owner; family members ask the owner first; guests and assistants never
-/// act on them. None of the last three may answer an approval.
-pub(crate) fn critical_rule_for(role: PrincipalRole) -> CriticalRule {
-    match role {
-        PrincipalRole::Admin => CriticalRule::Owner,
-        PrincipalRole::Family => CriticalRule::AskFirst,
-        PrincipalRole::Guest | PrincipalRole::Agent => CriticalRule::Never,
-    }
 }
 
 /// Gives a person what their role promises (see `docs/security.md`), whatever grants their
@@ -2277,7 +2263,10 @@ pub(crate) fn critical_rule_for(role: PrincipalRole) -> CriticalRule {
 /// none of the grants an older hub version gave the role that it no longer has. Only the live
 /// access changes; the stored token is untouched, so this runs again at every start.
 fn apply_household_role(grants: &GrantTable, record: &PrincipalRecord) -> Result<(), CoreError> {
-    grants.set_critical_rule(record.principal.clone(), critical_rule_for(record.role));
+    if record.kind != record.role.principal_kind() || record.subscriber_class != record.role.subscriber_class() {
+        return Err(CoreError::Denied("inconsistent household role".into()));
+    }
+    grants.register_household(record.principal.clone(), record.role);
     let live = grants.list_for_principal(&record.principal);
     for grant in live.iter().filter(|grant| record.role.retired_grant(grant)) {
         grants.revoke_grant(grant.id, &PrincipalId::root())?;
@@ -5926,8 +5915,72 @@ fn spawn_revocation_watcher(
     })
 }
 
+/// Keep one bounded child identity per credential. An epoch change revokes
+/// the old child tokens and rebuilds its grant intersection before reuse.
+#[derive(Clone)]
+struct DevAgents(mpsc::Sender<(PrincipalId, tokio::sync::oneshot::Sender<PrincipalId>)>);
+
+impl DevAgents {
+    fn start(bus: Arc<EventBus>) -> Self {
+        let (tx, mut rx) = mpsc::channel::<(PrincipalId, tokio::sync::oneshot::Sender<PrincipalId>)>(32);
+        tokio::spawn(async move {
+            let grants = bus.grants();
+            let mut agents = BTreeMap::<PrincipalId, (PrincipalId, totem_core::GrantEpoch)>::new();
+            while let Some((owner, reply)) = rx.recv().await {
+                if agents.len() == 32 && !agents.contains_key(&owner) {
+                    agents.retain(|parent, (child, _)| {
+                        grants.has_any_grants(parent)
+                            || grants.revoke_all_for_principal(child, &PrincipalId::root()).is_err()
+                    });
+                }
+                if !grants.has_any_grants(&owner) {
+                    continue;
+                }
+                let epoch = grants.current_epoch(&owner);
+                let id = match agents.get(&owner) {
+                    Some((id, bound)) if *bound == epoch => {
+                        let _ = reply.send(id.clone());
+                        continue;
+                    }
+                    Some((id, _)) => {
+                        if grants.revoke_all_for_principal(id, &PrincipalId::root()).is_err() {
+                            continue;
+                        }
+                        id.clone()
+                    }
+                    None if agents.len() < 32 => {
+                        let Ok(id) = PrincipalId::new(format!("/local/stdio/{}", uuid::Uuid::now_v7())) else {
+                            continue;
+                        };
+                        grants.register_household(id.clone(), PrincipalRole::Agent);
+                        id
+                    }
+                    None => continue,
+                };
+                let ceiling = PrincipalRole::Agent.default_grants(&id);
+                if bus.delegate_household_agent(&owner, &id, &ceiling).is_err()
+                    || deny_setup_step_receive(grants, &id).is_err()
+                {
+                    let _ = grants.revoke_all_for_principal(&id, &PrincipalId::root());
+                    continue;
+                }
+                agents.insert(owner, (id.clone(), epoch));
+                let _ = reply.send(id);
+            }
+        });
+        Self(tx)
+    }
+
+    async fn for_owner(&self, owner: PrincipalId) -> Option<PrincipalId> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.try_send((owner, tx)).ok()?;
+        rx.await.ok()
+    }
+}
+
 #[derive(Clone)]
 struct HttpAuthState {
+    dev_agent: Option<DevAgents>,
     grants: Arc<GrantTable>,
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
@@ -5951,7 +6004,7 @@ impl HttpAuthState {
 pub struct DaemonHttpAdapter {
     manifest: AdapterManifest,
     bind_addr: SocketAddr,
-    grants: Arc<GrantTable>,
+    bus: Arc<EventBus>,
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
     ui: UiAssets,
@@ -5998,7 +6051,7 @@ impl DaemonHttpAdapter {
         Ok(Self {
             manifest,
             bind_addr,
-            grants: Arc::clone(bus.grants()),
+            bus,
             store,
             root_token_sha256,
             ui: UiAssets::None,
@@ -6068,8 +6121,13 @@ impl Adapter for DaemonHttpAdapter {
             let _ = self.bound_addr_tx.send(Some(addr));
         }
 
+        // No bearer is ever issued to the developer. The normal HTTP gateway
+        // exchanges the original credential on every request, including SSE.
+        let dev_agent = self.bind_addr.ip().is_loopback()
+            .then(|| DevAgents::start(Arc::clone(&self.bus)));
         let auth_state = HttpAuthState {
-            grants: Arc::clone(&self.grants),
+            dev_agent,
+            grants: Arc::clone(self.bus.grants()),
             store: Arc::clone(&self.store),
             root_token_sha256: self.root_token_sha256,
             access_records: Arc::default(),
@@ -6143,6 +6201,18 @@ async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<P
         let _ = state
             .grants
             .revoke_all_for_principal(&record.principal, &PrincipalId::root());
+    }
+    // Role migration is a boot/first-use operation. Reinstalling defaults
+    // on each bearer exchange would undo a live grant revocation, including
+    // when deriving a more restricted child of this credential.
+    if !replaced && state.grants.household_role(&record.principal) == Some(record.role) {
+        if record.kind != record.role.principal_kind()
+            || record.subscriber_class != record.role.subscriber_class()
+            || state.grants.critical_rule(&record.principal) != Some(record.role.critical_rule())
+        {
+            return None;
+        }
+        return Some(record.principal);
     }
     let registered_as = state
         .grants
@@ -6225,6 +6295,25 @@ async fn authorize_request(
         return next.run(request).await;
     };
 
+    let dev = request.headers().get(totem_protocol::AGENT_SESSION_HEADER)
+        .is_some_and(|mode| mode == totem_protocol::AGENT_DEV_SESSION);
+    let principal = if dev && matches!(state.grants.household_role(&principal),
+        Some(PrincipalRole::Admin | PrincipalRole::Family))
+    {
+        if totem_server::remote_request_meta(request.headers()).is_some() {
+            return unauthorized_response();
+        }
+        let Some(agents) = state.dev_agent.as_ref() else { return unauthorized_response() };
+        let epoch = state.grants.watch_epoch(&principal);
+        let Some(agent) = agents.for_owner(principal).await else {return unauthorized_response()};
+        if !matches!(epoch.has_changed(), Ok(false)) {
+            return unauthorized_response();
+        }
+        request.extensions_mut().insert(totem_server::ParentEpoch(epoch));
+        agent
+    } else {
+        principal
+    };
     let ttl_secs = if request.method() == Method::GET && request.uri().path() == "/v1/events" {
         300
     } else {
@@ -8069,6 +8158,35 @@ mod tests {
         );
         assert_eq!(first_schedule_matching("/adapters/clock/hourly", &schedules), None);
         assert_eq!(first_schedule_matching("/adapters/clock/**", &[]), None);
+    }
+
+    #[tokio::test]
+    async fn dev_delegation_survives_a_failed_owner_and_reclaims_revoked_slots() {
+        let bus = EventBus::new("local-delegation");
+        let agents = DevAgents::start(bus.clone());
+        let grants = bus.grants();
+        let invalid = PrincipalId::new("/principals/unknown").unwrap();
+        grants.register_household(invalid.clone(), PrincipalRole::Guest);
+        for grant in PrincipalRole::Guest.default_grants(&invalid) {
+            grants.add_grant(grant).unwrap();
+        }
+        assert!(agents.for_owner(invalid).await.is_none());
+        let mut owners = Vec::new();
+        for n in 0..33 {
+            let owner = PrincipalId::new(format!("/principals/member{n}")).unwrap();
+            grants.register_household(owner.clone(), PrincipalRole::Family);
+            for grant in PrincipalRole::Family.default_grants(&owner) {
+                grants.add_grant(grant).unwrap();
+            }
+            owners.push(owner);
+        }
+        for owner in &owners[..32] {
+            assert!(agents.for_owner(owner.clone()).await.is_some(), "{owner}");
+        }
+        assert!(agents.for_owner(owners[32].clone()).await.is_none());
+        grants.revoke_all_for_principal(&owners[0], &PrincipalId::root()).unwrap();
+        assert!(agents.for_owner(owners[32].clone()).await.is_some());
+        assert!(agents.for_owner(owners[0].clone()).await.is_none());
     }
 
     fn setup_step_denies(grants: &GrantTable, principal: &PrincipalId) -> usize {

@@ -92,13 +92,21 @@ async fn toggles_at_once_each_flip_the_switch_and_answer_the_state_they_left() {
     let dir = TempDir(std::env::temp_dir().join(format!("totem-mcp-toggles-{}", Uuid::now_v7())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
-    let admin = Arc::new(assistant(&daemon, "/principals/house-assistant", PrincipalRole::Admin));
+    // Spread the burst across two agents so neither exceeds the household rate ceiling.
+    let agents = ["one", "two"].map(|name| Arc::new(assistant(
+        &daemon, &format!("/principals/{name}"), PrincipalRole::Agent)));
+
+    let (failed,preview) = call(&agents[0],"control_device",
+        json!({"device":"Porch light","action":"toggle","dry_run":true})).await;
+    assert!(!failed,"{preview}");
+    assert_eq!(preview["would_apply"][0]["schema"],"switch.toggle.request@1","{preview}");
+    assert!(!porch_light_on(&daemon));
 
     let calls: Vec<_> = (0..TOGETHER)
-        .map(|_| {
-            let admin = Arc::clone(&admin);
+        .map(|i| {
+            let agent = Arc::clone(&agents[i % agents.len()]);
             tokio::spawn(async move {
-                call(&admin, "control_device", json!({ "device": "Porch light", "action": "toggle" })).await
+                call(&agent, "control_device", json!({ "device": "Porch light", "action": "toggle" })).await
             })
         })
         .collect();
@@ -125,5 +133,15 @@ async fn toggles_at_once_each_flip_the_switch_and_answer_the_state_they_left() {
     let (failed, body) = call(&agent, "control_device", json!({ "device": "Porch light", "action": "turn_on" })).await;
     assert!(!failed, "{body}");
     assert!(porch_light_on(&daemon));
+    let light = daemon.bus().paths().resolve(&Path::new("/helpers/porch-light").unwrap()).unwrap();
+    daemon.state_store().set_protected_load(daemon.bus(), light, true).unwrap();
+    for dry_run in [true, false] {
+        let (_, body) = call(&agent, "control_device", json!({
+            "device": "Porch light", "action": "toggle", "dry_run": dry_run
+        })).await;
+        assert_eq!(body["reason"], "protected_load_requires_approval", "{body}");
+        assert!(porch_light_on(&daemon));
+        assert_eq!(daemon.bus().pending_ask_count(), 0);
+    }
     daemon.shutdown().await.unwrap();
 }

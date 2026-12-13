@@ -469,3 +469,117 @@ async fn a_routine_an_assistant_sets_off_never_reaches_a_protected_device_and_ac
 
     daemon.shutdown().await.expect("the hub stops");
 }
+
+#[tokio::test]
+async fn owner_protection_survives_restart_and_preview_never_spends_or_asks() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    let assistant = mint(&daemon, "assistant", PrincipalRole::Agent);
+    let member = mint(&daemon, "member", PrincipalRole::Family);
+    let id = daemon.bus().paths().resolve(&p(PUMP)).unwrap();
+    let path = format!("http://{addr}/v1/devices/{}/protected-load", id.id);
+    for (name,commandable,status) in [("fan@1",true,204),("thermostat@1",true,204),
+        ("valve@1",true,422),("temperature@1",false,422)] {
+        let schema = schema(name);
+        let target = p(&format!("/home/{}",schema.family()));
+        let accepted = commandable.then_some(schema.clone()).into_iter().collect();
+        let thing = daemon.bus().paths().register(target,vec![schema],accepted).unwrap();
+        let result = client.put(format!("http://{addr}/v1/devices/{}/protected-load",thing.id))
+            .bearer_auth(ROOT_TOKEN).json(&json!({"protected":true})).send().await.unwrap();
+        assert_eq!(result.status().as_u16(),status,"{name}: {}",result.text().await.unwrap());
+    }
+    let preview = json!({"path": PUMP, "schema":"switch@1","payload":{"on":true}});
+    let before = daemon.bus().state_revision(id);
+    for _ in 0..2 {
+        let plan: Value = client.post(format!("http://{addr}/v1/requests/preview"))
+            .bearer_auth(&assistant).json(&preview).send().await.unwrap().json().await.unwrap();
+        assert_eq!(plan["gate"]["gate"], "allow", "{plan}");
+        assert_eq!(plan["rate_remaining"], 30);
+        assert_eq!(plan["revision"]["state_rev"], before.state_rev);
+    }
+    for (token, status) in [(&assistant[..], 403), (&member[..], 403), (ROOT_TOKEN, 204)] {
+        let response = client.put(&path).bearer_auth(token).json(&json!({"protected":true}))
+            .send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{}", response.text().await.unwrap());
+    }
+    let inventory: Value = client.get(format!("http://{addr}/v1/devices?policy=true"))
+        .bearer_auth(&assistant).send().await.unwrap().json().await.unwrap();
+    let policy = inventory["policies"].as_array().unwrap().iter()
+        .find(|entry| entry["id"] == id.id.to_string()).unwrap();
+    let command = policy["commands"].as_array().unwrap().iter()
+        .find(|entry| entry["schema"] == "switch@1").unwrap();
+    assert_eq!(command["plan"]["gate"]["gate"], "ask");
+    assert_eq!(command["plan"]["gate"]["explicit"], true);
+    assert_eq!(command["plan"]["hazard"], "protected_load");
+    let (kind, _) = request(&client, addr, &assistant, PUMP, "switch@1", json!({"on":true})).await;
+    assert!(kind.starts_with("http 403"), "{kind}");
+    assert_eq!(daemon.bus().pending_ask_count(), 0);
+    assert!(!is_on(&daemon, PUMP));
+    daemon.shutdown().await.unwrap();
+
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    let addr = daemon.http_addr();
+    let plan: Value = client.post(format!("http://{addr}/v1/requests/preview"))
+        .bearer_auth(&assistant).json(&preview).send().await.unwrap().json().await.unwrap();
+    assert_eq!(plan["hazard"], "protected_load", "{plan}");
+    assert_eq!(plan["gate"]["gate"], "ask");
+    assert_eq!(daemon.bus().pending_ask_count(), 0);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_stdio_inherits_family_denials_and_rebinds_after_revocation() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    let addr = daemon.http_addr();
+    let token = mint(&daemon, "member", PrincipalRole::Family);
+    let member = PrincipalId::new("/principals/member").unwrap();
+    let denied = |action, target| Grant::new(member.clone(), action, target, SchemaPattern::Any,
+        GrantEffect::Deny, PrincipalId::root());
+    let office = "/home/office/lamp";
+    let switch = schema("switch@1");
+    daemon.bus().paths().register(p(office), vec![switch.clone()], vec![switch]).unwrap();
+    for action in [BusAction::Receive, BusAction::Request] {
+        daemon.state_store().upsert_grant(&denied(action,
+            GrantTarget::PathGlob(PathGlob::new("/home/office/**").unwrap()))).unwrap();
+    }
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(totem_protocol::AGENT_SESSION_HEADER, totem_protocol::AGENT_DEV_SESSION.parse().unwrap());
+    let client = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let get = |route: &str| client.get(format!("http://{addr}/v1/{route}")).bearer_auth(&token);
+    let access: Value = get("grants").send().await.unwrap().json().await.unwrap();
+    assert_eq!(access["role"], "agent", "{access}");
+    let directory: Value = get("devices").send().await.unwrap().json().await.unwrap();
+    let paths = directory["devices"].as_array().unwrap();
+    assert!(paths.iter().any(|device| device["path"] == LAMP));
+    assert!(paths.iter().all(|device| device["path"] != office));
+    let (kind, _) = request(&client, addr, &token, office, "switch@1", json!({"on":true})).await;
+    assert!(kind.starts_with("http 403"), "{kind}");
+    answered(&client, addr, &token, LAMP, "switch@1", json!({"on":true})).await;
+    daemon.bus().grants().add_revoking_deny(denied(BusAction::Request, GrantTarget::ExactPath(p(LAMP)))).unwrap();
+    let rebound: Value = get("grants").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rebound["role"], "agent", "{rebound}");
+    assert_ne!(rebound["grant_epoch"], access["grant_epoch"]);
+    let (kind, _) = request(&client, addr, &token, LAMP, "switch@1", json!({"on":false})).await;
+    assert!(kind.starts_with("http 403"), "{kind}");
+    assert!(is_on(&daemon, LAMP));
+
+    // Remove the broad request grant. Only one explicitly pinned switch
+    // remains available to the human, and therefore to their local agent.
+    let grants = daemon.bus().grants();
+    let blanket = grants.list_for_principal(&member).into_iter().find(|grant| {
+        grant.action == BusAction::Request && grant.effect == GrantEffect::Allow
+            && grant.target == GrantTarget::PathGlob(PathGlob::any())
+            && grant.schema == SchemaPattern::Any
+    }).unwrap();
+    let fan = daemon.bus().paths().resolve(&p(DESK_FAN)).unwrap();
+    grants.add_grant(Grant::new(member.clone(), BusAction::Request, GrantTarget::Thing(fan),
+        SchemaPattern::Exact(schema("switch@1")), GrantEffect::Allow, PrincipalId::root())).unwrap();
+    grants.revoke_grant(blanket.id, &PrincipalId::root()).unwrap();
+    let (kind, _) = request(&client, addr, &token, PUMP, "switch@1", json!({"on":true})).await;
+    assert!(kind.starts_with("http 403"), "{kind}");
+    answered(&client, addr, &token, DESK_FAN, "switch@1", json!({"on":true})).await;
+    daemon.shutdown().await.unwrap();
+}

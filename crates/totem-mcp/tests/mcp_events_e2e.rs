@@ -12,13 +12,11 @@
 //! - Hub SSE drop reconnect without stalling stdio + `notifications/events/terminated` on revoke
 //! - Periodic `notifications/events/heartbeat` on a quiet stream
 
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::net::TcpListener;
 use totem_core::{
     BusAction, DeliveryClass, Event, EventBus, Grant, GrantApprovalPayload, GrantAskPayload,
@@ -32,6 +30,12 @@ use totem_mcp::events::{
 use totem_mcp::McpServer;
 use totem_protocol::{EventFrame, StreamControl};
 use totem_server::ServerAdapter;
+
+#[path = "mcp_events_e2e/layout.rs"]
+mod layout;
+#[path = "mcp_events_e2e/reconnect.rs"]
+mod reconnect;
+use reconnect::{check_reconnect, Interruption};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIET_WINDOW: Duration = Duration::from_millis(250);
@@ -185,11 +189,7 @@ impl TestHub {
         }
 
         let agent = principal("/principals/assistant");
-        bus.grants().register_principal(
-            agent.clone(),
-            PrincipalKind::LlmAgent,
-            SubscriberClass::Agent,
-        );
+        bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
         bus.grants()
             .add_grant(Grant::new(
                 agent.clone(),
@@ -201,6 +201,13 @@ impl TestHub {
             ))
             .unwrap();
 
+
+        bus.grants().add_grant(Grant::new(
+            agent.clone(), BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::new("/system/integrations/**").unwrap()),
+            SchemaPattern::Exact(schema("integration.status@1")),
+            GrantEffect::Allow, PrincipalId::root(),
+        )).unwrap();
 
         let agent_token = bus
             .grants()
@@ -216,10 +223,10 @@ impl TestHub {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
+        let rooms = layout::Rooms(tokio::sync::watch::channel(Default::default()).0);
+        let server = Arc::new(ServerAdapter::with_listener(listener).unwrap().with_rooms(Arc::new(rooms)));
         let supervisor = Supervisor::new(Arc::clone(&bus));
         supervisor.start_root_adapter(server).unwrap();
-        tokio::time::sleep(Duration::from_millis(25)).await;
 
         Self {
             bus,
@@ -582,11 +589,14 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
             ))
             .unwrap();
     }
-    let agent = principal("/principals/assistant");
+    // The assistant observes a household member's Ask. It cannot raise its
+    // own Critical ticket, even with a pinned grant.
+    let member = principal("/principals/member");
+    hub.bus.grants().register_principal(member.clone(), PrincipalKind::Human, SubscriberClass::Standard);
     hub.bus
         .grants()
         .add_grant(Grant::new(
-            agent.clone(),
+            principal("/principals/assistant"),
             BusAction::Receive,
             GrantTarget::Thing(lock),
             SchemaPattern::Any,
@@ -597,7 +607,7 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
     hub.bus
         .grants()
         .add_grant(Grant::new(
-            agent.clone(),
+            member.clone(),
             BusAction::Request,
             GrantTarget::Thing(lock),
             SchemaPattern::Exact(schema("lock@1")),
@@ -718,7 +728,7 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
             "id": "hue",
             "name": "Philips Hue",
             "state": "failed",
-            "message": "Bridge unreachable.",
+            "message": "Bridge unreachable at 192.0.2.10.",
             "since_ms": 1765200000000i64
         }),
     );
@@ -732,7 +742,11 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
     assert_eq!(ev["params"]["data"]["integration"], "hue");
     assert_eq!(ev["params"]["data"]["name"], "Philips Hue");
     assert_eq!(ev["params"]["data"]["state"], "failed");
-    assert_eq!(ev["params"]["data"]["message"], "Bridge unreachable.");
+    assert!(ev["params"]["data"]["message"].is_null(), "{ev}");
+    let statuses = reqwest::Client::new().get(format!("{}/v1/integrations",hub.url))
+        .bearer_auth(&hub.agent_token).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(statuses["integrations"][0]["name"],"Philips Hue");
+    assert!(!statuses.to_string().contains("192.0.2.10"),"{statuses}");
 
     // 4. Trigger real approval.requested and approval.resolved on the bus!
     let req_bus = Arc::clone(&hub.bus);
@@ -743,8 +757,8 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
             schema("lock@1"),
             json!({ "locked": false }),
             5_000,
-            agent,
-            Origin::LlmDerived,
+            member,
+            Origin::Human,
         );
         let _ = req_bus.request(req).await;
     });
@@ -828,13 +842,39 @@ async fn resource_subscribe_emits_updates_and_unsubscribe_stops_them() {
         .await;
     assert_eq!(sub2["result"], json!({}));
 
-    // Give the shared SSE pump a brief moment to complete handshake with the hub.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let detail = format!("totem://device/{}", lamp.id);
+    let extra = ["totem://home/status","totem://home/devices",detail.as_str(),"totem://room/kitchen"];
+    for (n,uri) in extra.iter().enumerate() {
+        let reply = session.ask(json!({"jsonrpc":"2.0","id":10+n,"method":"resources/subscribe","params":{"uri":uri}})).await;
+        assert_eq!(reply["result"],json!({}));
+    }
+    let templates = session.ask(json!({"jsonrpc":"2.0","id":20,"method":"resources/templates/list"})).await;
+    assert_eq!(templates["result"]["resourceTemplates"].as_array().unwrap().len(),3);
+    // A directory read synchronizes with the shared SSE pump.
+    let reply = session.ask(json!({"jsonrpc":"2.0","id":21,"method":"resources/read","params":{"uri":"totem://home/devices"}})).await;
+    let directory:Value = serde_json::from_str(reply["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(directory["items"][0]["id"],json!(lamp.id));
+
+    let access = "totem://home/access";
+    session.ask(json!({"jsonrpc":"2.0","id":22,"method":"resources/subscribe","params":{"uri":access}})).await;
+    hub.bus.protect_load(lamp,true).unwrap();
+    let mut expected = vec![detail.as_str(),"totem://home/status","totem://home/devices",access,
+        "totem://devices","totem://device/home/kitchen/lamp","totem://room/kitchen"];
+    while !expected.is_empty() {
+        let msg = session.wait_for("load protection", |m| m["method"] == "notifications/resources/updated").await;
+        let uri = msg["params"]["uri"].as_str().unwrap();
+        let at = expected.iter().position(|&target| target == uri).expect("one update per subscribed resource");
+        expected.remove(at);
+    }
+    let reply = session.ask(json!({"jsonrpc":"2.0","id":23,"method":"resources/read","params":{"uri":detail}})).await;
+    let state:Value = serde_json::from_str(reply["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(state["hazard"],"protected_load","{state}");
+    session.ask(json!({"jsonrpc":"2.0","id":24,"method":"resources/unsubscribe","params":{"uri":access}})).await;
 
     hub.emit_fact(lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": true }));
 
     let mut updated_uris = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..6 {
         let msg = session
             .wait_for("notifications/resources/updated", |m| {
                 m["method"] == "notifications/resources/updated"
@@ -843,13 +883,17 @@ async fn resource_subscribe_emits_updates_and_unsubscribe_stops_them() {
         updated_uris.push(msg["params"]["uri"].as_str().unwrap().to_owned());
     }
     updated_uris.sort();
-    assert_eq!(
-        updated_uris,
-        vec![
-            "totem://device/home/kitchen/lamp".to_owned(),
-            "totem://devices".to_owned(),
-        ]
-    );
+    let mut wanted = vec!["totem://device/home/kitchen/lamp","totem://devices"];
+    wanted.extend(extra);
+    wanted.sort();
+    assert_eq!(updated_uris,wanted);
+    for (n,uri) in extra.iter().enumerate() {
+        let reply = session.ask(json!({"jsonrpc":"2.0","id":30+n,"method":"resources/unsubscribe","params":{"uri":uri}})).await;
+        assert_eq!(reply["result"],json!({}));
+    }
+    let reply = session.ask(json!({"jsonrpc":"2.0","id":40,"method":"resources/read","params":{"uri":detail}})).await;
+    let state:Value = serde_json::from_str(reply["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(state["attributes"]["on"],true);
 
     // Unsubscribe from both resources.
     let unsub1 = session
@@ -943,146 +987,17 @@ async fn invalid_event_and_resource_params_return_expected_error_codes() {
 
 #[tokio::test]
 async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let sse_connections = Arc::new(AtomicUsize::new(0));
-    let sse_counter = Arc::clone(&sse_connections);
+    check_reconnect(Interruption::Revoke).await;
+}
 
-    let mock_hub = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let sse_counter = Arc::clone(&sse_counter);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("GET /v1/devices") {
-                    let body = r#"{"devices":[]}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                    return;
-                }
-                if first_line.starts_with("GET /v1/events") {
-                    let conn_num = sse_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let header = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
-                    if socket.write_all(header.as_bytes()).await.is_err() {
-                        return;
-                    }
-                    let connected = StreamControl::Connected {
-                        principal: principal("/principals/assistant"),
-                        grant_epoch: GrantEpoch(1),
-                    };
-                    let connected_frame = format!(
-                        "event: control\ndata: {}\n\n",
-                        serde_json::to_string(&connected).unwrap()
-                    );
-                    let _ = socket.write_all(connected_frame.as_bytes()).await;
-                    let _ = socket.flush().await;
+#[tokio::test]
+async fn replacements_refresh_once_and_revocation_during_lag_terminates() {
+    check_reconnect(Interruption::Replace).await;
+}
 
-                    if conn_num == 1 {
-                        // Drop the first SSE connection abruptly after sending Connected.
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        let _ = socket.shutdown().await;
-                        return;
-                    }
-
-                    // Second connection: emit one live switch event, then revoke the stream.
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    let ev = Event::fact(
-                        ThingId::mint(),
-                        p("/home/den/lamp"),
-                        schema("switch@1"),
-                        json!({ "on": true }),
-                        principal("/adapters/sim"),
-                        Origin::Adapter,
-                    );
-                    let frame = EventFrame { id: ev.id, event: ev };
-                    let sse_ev = format!(
-                        "id: {}\nevent: totem\ndata: {}\n\n",
-                        frame.id.0,
-                        serde_json::to_string(&frame).unwrap()
-                    );
-                    let _ = socket.write_all(sse_ev.as_bytes()).await;
-                    let _ = socket.flush().await;
-
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    let revoked = StreamControl::Revoked {
-                        reason: "grant epoch invalidated".to_owned(),
-                    };
-                    let revoked_frame = format!(
-                        "event: control\ndata: {}\n\n",
-                        serde_json::to_string(&revoked).unwrap()
-                    );
-                    let _ = socket.write_all(revoked_frame.as_bytes()).await;
-                    let _ = socket.flush().await;
-                }
-            });
-        }
-    });
-
-    let url = format!("http://{addr}");
-    let mut session = Session::start(McpServer::try_new(&url, "totem_mock_token_123").unwrap());
-
-    session
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "events/stream",
-            "params": { "name": "device.changed" }
-        }))
-        .await;
-
-    // 1. First active notification.
-    let first_active = session
-        .wait_for("first active", |m| m["method"] == "notifications/events/active")
-        .await;
-    assert_eq!(first_active["params"]["truncated"], false);
-
-    // 2. While the first SSE drops and reconnects, stdio ping still answers immediately!
-    let pong = session
-        .ask(json!({ "jsonrpc": "2.0", "id": 50, "method": "ping" }))
-        .await;
-    assert_eq!(pong["result"], json!({}));
-
-    // 3. Transient disconnect emits notifications/events/error, then reconnect emits active
-    //    with truncated: true and delivers the event on connection #2.
-    let transient_err = session
-        .wait_for("transient error", |m| m["method"] == "notifications/events/error")
-        .await;
-    assert_eq!(transient_err["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
-    assert_eq!(transient_err["params"]["error"]["code"], -32603);
-
-    let reconnected_active = session
-        .wait_for("reconnected active", |m| {
-            m["method"] == "notifications/events/active" && m["params"]["truncated"] == true
-        })
-        .await;
-    assert_eq!(reconnected_active["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
-
-    let ev = session
-        .wait_for("reconnected event", |m| m["method"] == "notifications/events/event")
-        .await;
-    assert_eq!(ev["params"]["data"]["path"], "/home/den/lamp");
-
-    // 4. Revocation sends notifications/events/terminated with SEP-3415 -32024 Forbidden.
-    let term = session
-        .wait_for("terminated", |m| m["method"] == "notifications/events/terminated")
-        .await;
-    assert_eq!(term["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
-    assert_eq!(term["params"]["error"]["code"], -32024);
-    assert!(sse_connections.load(Ordering::SeqCst) >= 2);
-
-    session.finish().await;
-    mock_hub.abort();
+#[tokio::test]
+async fn a_second_disconnect_during_seed_unblocks_directory_readers() {
+    check_reconnect(Interruption::Outage).await;
 }
 
 #[tokio::test]
@@ -1172,11 +1087,7 @@ async fn event_stream_respects_caller_grants_and_room_filter() {
 
     // Mint a restricted agent that may ONLY receive under /home/**, never /private/**.
     let limited = principal("/principals/limited-agent");
-    hub.bus.grants().register_principal(
-        limited.clone(),
-        PrincipalKind::LlmAgent,
-        SubscriberClass::Agent,
-    );
+    hub.bus.grants().register_household(limited.clone(), totem_core::household::PrincipalRole::Agent);
     let home_glob = PathGlob::new("/home/**").unwrap();
     hub.bus
         .grants()

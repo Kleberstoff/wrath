@@ -2,6 +2,7 @@
 //! compiling against the public `AdapterContext` API only (zero private core hooks).
 
 mod envelope_io;
+mod idempotency;
 pub mod approvals;
 pub mod devices;
 pub mod error_logs;
@@ -229,6 +230,7 @@ impl RootBearerAuth {
 /// Per-router handles cloned by Axum on each request.
 #[derive(Clone)]
 struct AppState {
+    changes: idempotency::Ledger,
     ctx: Arc<AdapterContext>,
     root_auth: Option<Arc<RootBearerAuth>>,
     ui: Arc<UiAssets>,
@@ -395,6 +397,7 @@ fn build_router_inner(
         ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: approvals::MAX_TRACKED_APPROVALS })
     }));
     let state = AppState {
+        changes: idempotency::Ledger::start(),
         ctx: Arc::new(ctx),
         root_auth: root_auth.map(Arc::new),
         ui: Arc::new(ui),
@@ -408,6 +411,7 @@ fn build_router_inner(
     let protected = Router::new()
         .route("/v1/events", get(handle_stream_events).post(handle_emit_event))
         .route("/v1/requests", post(handle_submit_request))
+        .route("/v1/requests/preview", post(handle_preview_request))
         .route("/v1/paths", get(handle_list_paths))
         .route("/v1/schemas", get(handle_list_schemas))
         .route("/v1/grants", get(handle_list_grants))
@@ -598,7 +602,7 @@ impl Adapter for ServerAdapter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -1000,7 +1004,20 @@ async fn require_token(
     next: axum::middleware::Next,
 ) -> Response {
     match check_token(&state, request.headers(), remote_request_meta(request.headers()).as_ref()) {
-        Ok(_) => next.run(request).await,
+        Ok(session) => {
+            if request.headers().contains_key(totem_protocol::AGENT_SESSION_HEADER)
+                && !session.is_household_agent()
+            {
+                use totem_core::household::PrincipalRole;
+                let code = match session.household_role() {
+                    Ok(Some(PrincipalRole::Admin | PrincipalRole::Family)) => "privileged_token_rejected",
+                    _ => "agent_required",
+                };
+                return ApiError::new(StatusCode::FORBIDDEN, code,
+                    "Use an assistant access token.").into_response();
+            }
+            next.run(request).await
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -1158,10 +1175,10 @@ async fn handle_list_integrations(
 fn session_devices(
     session: &PrincipalSession,
     layout: &totem_routines::rooms::HomeLayout,
-) -> Result<Vec<totem_protocol::Device>, ApiError> {
+) -> Result<(Vec<totem_protocol::Device>, devices::RetainedState), ApiError> {
     let records = session.list_paths().map_err(ApiError::from_core)?;
     let sub = session
-        .subscribe(path_filter("/**", SchemaPattern::Any), snapshot_delivery())
+        .subscribe(session.scope_filter(), snapshot_delivery())
         .map_err(ApiError::from_core)?;
     let mut retained: devices::RetainedState = BTreeMap::new();
     // The parts of integrations that say they cannot reach their device, and since when.
@@ -1208,18 +1225,62 @@ fn session_devices(
                     devices::protected_kind_schemas(record).all(|schema| session.may_receive(record, schema))
                 })
     });
-    Ok(listed)
+    Ok((listed, retained))
+}
+
+#[derive(serde::Deserialize)]
+struct DevicesQuery {
+    #[serde(default)]
+    policy: bool,
 }
 
 async fn handle_list_devices(
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<DevicesQuery>,
     headers: HeaderMap,
 ) -> Result<Json<DevicesResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let layout = rooms::current_layout(&state).await;
-    Ok(Json(DevicesResponse {
-        devices: session_devices(&session, &layout)?,
-    }))
+    let (devices, mut retained) = session_devices(&session, &layout)?;
+    let mut policies = Vec::new();
+    if query.policy {
+        let live = if headers.contains_key(totem_protocol::AGENT_SESSION_HEADER) {
+            Some(session.list_schemas().map_err(ApiError::from_core)?.into_iter()
+                .filter(totem_core::kernel::is_retained_schema)
+                .map(|s| s.name).collect::<std::collections::HashSet<_>>())
+        } else {
+            None
+        };
+        for device in &devices {
+            let Some(id) = session.resolve_path(&device.path).filter(|id| id.id == device.id) else {
+                continue;
+            };
+            let Some(record) = session.thing_record(id) else { continue };
+            let commands: Vec<_> = record.schemas_accepted.iter().filter_map(|schema| {
+                let event = Event::request(id, device.path.clone(), schema.clone(),
+                    serde_json::json!({}), totem_core::MAX_REQUEST_DEADLINE_MS,
+                    session.principal().clone(), Origin::Adapter);
+                let plan = session.preview(event).ok()?;
+                (plan.revision.thing_id == id).then_some(totem_protocol::CommandPolicy { schema: schema.clone(), plan })
+            }).collect();
+            let Some((hazard, active_override)) = session.thing_safety(id).or_else(||
+                commands.first().map(|c| (c.plan.hazard, c.plan.active_override))) else { continue };
+            // Seed from the very same scoped replay as the listing, after visibility
+            // checks. Never include the layout, system facts or other Things.
+            let readings = if live.is_some() {
+                totem_protocol::readings::seed(device.kind, retained.remove(&id).unwrap_or_default())
+            } else {
+                BTreeMap::new()
+            };
+            let retained = live.as_ref().map(|names| record.schemas_emitted.iter()
+                .filter(|schema| names.contains(*schema) && session.may_receive(&record, schema))
+                .cloned().collect());
+            policies.push(totem_protocol::DevicePolicy {
+                id: device.id, commands, hazard, active_override, readings, retained,
+            });
+        }
+    }
+    Ok(Json(DevicesResponse { devices, policies }))
 }
 
 async fn handle_list_rooms(
@@ -1233,7 +1294,7 @@ async fn handle_list_rooms(
         None => (None, Vec::new()),
     };
     Ok(Json(RoomsResponse {
-        rooms: devices::derive_rooms(&session_devices(&session, &layout)?, &layout),
+        rooms: devices::derive_rooms(&session_devices(&session, &layout)?.0, &layout),
         not_loaded,
         notes,
     }))
@@ -1254,7 +1315,7 @@ async fn handle_list_approvals(
 
     let layout = rooms::current_layout(&state).await;
     let device_names: BTreeMap<_, _> = session_devices(&session, &layout)
-        .unwrap_or_default()
+        .unwrap_or_default().0
         .into_iter()
         .map(|device| (device.path.as_str().to_owned(), device.name))
         .collect();
@@ -1340,7 +1401,12 @@ async fn handle_openapi() -> Response {
     response
 }
 
+/// A downscoped stream ends when either the human credential or the agent is revoked.
+#[derive(Clone)]
+pub struct ParentEpoch(pub watch::Receiver<totem_core::GrantEpoch>);
+
 async fn handle_stream_events(
+    parent: Option<axum::Extension<ParentEpoch>>,
     State(state): State<AppState>,
     shutdown: Option<axum::Extension<watch::Receiver<bool>>>,
     headers: HeaderMap,
@@ -1382,12 +1448,20 @@ async fn handle_stream_events(
         }
     };
 
-    let filter = RouteFilter::new(GrantTarget::PathGlob(glob), schema)
-        .with_retained(include_retained);
+    let agent_directory = headers.contains_key(totem_protocol::AGENT_SESSION_HEADER)
+        && glob == PathGlob::any() && schema == SchemaPattern::Any;
+    let mut policy = agent_directory.then(|| session.watch_policy());
+    let mut layout = state.rooms.as_ref().filter(|_| agent_directory).map(|r| r.watch_layout());
+    let filter = if agent_directory {
+        session.scope_filter()
+    } else {
+        RouteFilter::new(GrantTarget::PathGlob(glob), schema)
+    }.with_retained(include_retained);
 
     let sub = session
         .subscribe(filter, delivery)
         .map_err(ApiError::from_core)?;
+    let mut parent_epoch = parent.map(|axum::Extension(ParentEpoch(rx))| rx);
     let mut epoch_rx = session.watch_epoch();
     let initial_epoch = session.grant_epoch();
     let principal = session.principal().clone();
@@ -1443,6 +1517,18 @@ async fn handle_stream_events(
             tokio::select! {
                 // Poll revocation first so a revoked stream never emits another event.
                 biased;
+                () = async {
+                    match &mut parent_epoch {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let revoked = StreamControl::Revoked { reason: revocation_reason.to_string() };
+                    if let Ok(frame) = SseEvent::default().event("control").json_data(&revoked) {
+                        let _ = tx.send(Ok(frame)).await;
+                    }
+                    break;
+                }
                 changed = epoch_rx.changed() => {
                     if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
                         let revoked = StreamControl::Revoked {
@@ -1457,6 +1543,26 @@ async fn handle_stream_events(
                 // H5: Drop the route immediately when the SSE client disconnects.
                 _ = tx.closed() => {
                     break;
+                }
+                id = async {
+                    match &mut policy {
+                        Some(changes) => match &mut layout {
+                            Some(edits) => tokio::select! {
+                                id = changes.next_visible() => id,
+                                result = edits.changed() => {
+                                    if result.is_err() { layout = None; }
+                                    None
+                                }
+                            },
+                            None => changes.next_visible().await,
+                        },
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let changed = StreamControl::DevicePolicyChanged { id: id.map(|thing| thing.id) };
+                    if let Ok(frame) = SseEvent::default().event("control").json_data(&changed) {
+                        if tx.send(Ok(frame)).await.is_err() { break; }
+                    }
                 }
                 maybe_delivery = sub.recv() => {
                     let Some(delivery) = maybe_delivery else {
@@ -1491,7 +1597,17 @@ async fn handle_stream_events(
                             })
                         })
                     });
-                    if is_hidden {
+                    // Diagnostics publishes every subject on one path. A read
+                    // grant on that path is not a read grant on each subject.
+                    let hidden_subject = delivery.event.schema.family() == "device.health" && {
+                        let payload = &delivery.event.payload;
+                        !payload.get("subject_path").and_then(serde_json::Value::as_str)
+                            .and_then(|p| Path::new(p).ok())
+                            .and_then(|p| stream_session.resolve_path(&p))
+                            .is_some_and(|id| payload.get("subject_thing_id").and_then(serde_json::Value::as_str)
+                                == Some(id.to_string().as_str()) && stream_session.thing_safety(id).is_some())
+                    };
+                    if is_hidden || hidden_subject {
                         if let Some(ack) = delivery.ack {
                             ack.ack();
                         }
@@ -1591,12 +1707,7 @@ async fn handle_emit_event(
     Ok((StatusCode::ACCEPTED, Json(EmitEventResponse { event_id })))
 }
 
-async fn handle_submit_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    ApiJson(body): ApiJson<SubmitRequestBody>,
-) -> Result<Json<RequestResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+fn request_event(session: &PrincipalSession, body: SubmitRequestBody) -> Result<Event, ApiError> {
     // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
     let thing_id = session
         .resolve_path(&body.path)
@@ -1619,6 +1730,48 @@ async fn handle_submit_request(
         event = event.with_causality(causality);
     }
 
+    Ok(event)
+}
+
+async fn handle_preview_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<SubmitRequestBody>,
+) -> Result<Json<totem_core::safety::ActuationPlan>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    let event = request_event(&session, body)?;
+    session.preview(event).map(Json).map_err(ApiError::from_core)
+}
+
+async fn handle_submit_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<SubmitRequestBody>,
+) -> Result<Json<RequestResponse>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    let event = request_event(&session, body)?;
+    if let Some(expected) = headers.get(totem_protocol::EXPECTED_DEVICE) {
+        if expected.to_str().ok().and_then(|s| Uuid::parse_str(s).ok()) != Some(event.thing_id.id) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "device_replaced", "This device has changed. Refresh the directory."));
+        }
+    }
+    let claim = if let Some(key) = headers.get(totem_protocol::IDEMPOTENCY_KEY) {
+        let key = key.to_str().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "Use a plain text key."))?;
+        match state.changes.begin(&session,&event,key).await? {
+            idempotency::Decision::Submit(claim) => Some(claim),
+            idempotency::Decision::Replay(answer) => {
+                session.verify_active().map_err(ApiError::from_core)?;
+                return *answer;
+            }
+        }
+    } else { None };
+    let result = submit_bound_request(&state,&session,event).await;
+    if let Some(claim) = claim { claim.finish(&result); }
+    result
+}
+
+async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:Event)
+    -> Result<Json<RequestResponse>,ApiError> {
     let correlation_id = match event.kind {
         EventKind::Request { correlation_id, .. } => correlation_id,
         _ => unreachable!("Event::request always produces EventKind::Request"),
@@ -1629,7 +1782,23 @@ async fn handle_submit_request(
     let _in_flight = state
         .approvals
         .track_request(correlation_id, event.payload.clone());
-    let outcome = session.request(event).await.map_err(ApiError::from_core)?;
+    let result = session.submit(event).await.map_err(ApiError::from_core)?;
+    let outcome = result.outcome;
+    if let Some(command) = result.refused {
+        let plan = command.plan;
+        if plan.admission(false) == Err(totem_core::safety::PolicyRefusal::ValueOutOfRange) {
+            let detail = plan.clamps.iter().find(|c| !c.accepts(&command.payload))
+                .and_then(|c| {
+                    let value = command.payload.get(&c.field)?.as_f64()?;
+                    (!(c.min..=c.max).contains(&value)).then(|| format!(
+                        "The device does not take that value: {} {value} is outside the range it takes, {} to {}.",
+                        c.field, c.min, c.max
+                    ))
+                })
+                .unwrap_or_else(|| "The device does not take that value.".into());
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_payload", detail));
+        }
+    }
     // A refused change is a refusal at the HTTP level too, said in plain words: a client that
     // reads only the status must never take it for done.
     if let EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } = &outcome.kind {
@@ -1719,7 +1888,12 @@ async fn handle_list_grants(
 ) -> Result<Json<GrantsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let grants = session.list_grants().map_err(ApiError::from_core)?;
+    let (kind, subscriber_class, critical_rule) = session.classification().map_err(ApiError::from_core)?;
     Ok(Json(GrantsResponse {
+        role: session.household_role().map_err(ApiError::from_core)?,
+        kind: Some(kind),
+        subscriber_class: Some(subscriber_class),
+        critical_rule,
         principal: session.principal().clone(),
         grant_epoch: session.grant_epoch(),
         grants,

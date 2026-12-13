@@ -87,11 +87,12 @@ definitions = []
     .unwrap()
 }
 
-fn things() -> [(&'static str, &'static str); 5] {
+fn things() -> [(&'static str, &'static str); 6] {
     [
         (LAMP, "switch@1"),
         (BROKEN, "switch@1"),
         (DOOR, "lock@1"),
+        ("/home/garage/garage-door", "cover@1"),
         (PORCH_ONE, "switch@1"),
         (PORCH_TWO, "switch@1"),
     ]
@@ -116,7 +117,11 @@ impl Adapter for SimHome {
     ) -> Result<(), CoreError> {
         let mut subs = Vec::new();
         for (path, name) in things() {
-            ctx.register_thing(p(path), vec![schema(name)], vec![schema(name)])?;
+            let thing = ctx.register_thing(p(path), vec![schema(name)], vec![schema(name)])?;
+            if path == PORCH_ONE {
+                ctx.report_physical_control(Event::fact(thing,p(path),schema(name),json!({"on":true}),
+                    ctx.principal().clone(),Origin::Adapter))?;
+            }
             subs.push((
                 path,
                 ctx.subscribe(
@@ -174,6 +179,9 @@ async fn start_home(daemon: &RunningDaemon) {
         Schema::new(schema("lock@1"), json!({ "type": "object" }))
             .with_retained(true)
             .with_safety(SafetyClass::Critical),
+        Schema::new(schema("cover@1"), json!({ "type": "object" }))
+            .with_retained(true)
+            .with_safety(SafetyClass::Critical),
         Schema::new(schema("home.confirmed@1"), json!({ "type": "object" })),
         Schema::new(schema("adapter.error@1"), json!({ "type": "object" })),
     ] {
@@ -194,7 +202,7 @@ async fn start_home(daemon: &RunningDaemon) {
         })
         .collect();
     let (ready, mut ready_rx) = watch::channel(false);
-    let names = vec![schema("switch@1"), schema("lock@1")];
+    let names = vec![schema("switch@1"), schema("lock@1"), schema("cover@1")];
     let home = SimHome {
         manifest: AdapterManifest {
             name: "sim-assistant-home".to_string(),
@@ -264,7 +272,7 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
         .unwrap()
         .bearer_token;
     let url = format!("http://{}", daemon.http_addr());
-    let assistant = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+    let assistant = McpServer::stdio(url.clone(), token.clone(), false, true).unwrap();
 
     // An everyday device: done.
     let (failed, body) = call(&assistant, "control_device", json!({ "device": "Lamp", "action": "turn_on" })).await;
@@ -297,6 +305,23 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
     assert_eq!(body["status"], json!("ambiguous_device"), "{body}");
     assert_eq!(body["candidates"].as_array().map(Vec::len), Some(2), "{body}");
 
+    let (failed, status) = call(&assistant, "home_status",json!({})).await;
+    assert!(!failed,"{status}");
+    assert_eq!(status["override_count"],1,"{status}");
+    let (_,overridden) = call(&assistant,"list_devices",json!({"overridden":true})).await;
+    assert_eq!(overridden["total_matched"],1,"{overridden}");
+    for dry_run in [false,true] {
+        for action in ["turn_off", "toggle"] {
+            let (_,answer) = call(&assistant,"control_device",json!({"device":PORCH_ONE,
+                "action":action,"dry_run":dry_run})).await;
+            assert_eq!(answer["outcome"],"blocked_by_override","{answer}");
+            assert_eq!(answer["lease"]["expires_at_ms"],overridden["items"][0]["override_until_ms"]);
+        }
+        let (_,answer) = call(&assistant,"control_device",json!({"device":"Lamp",
+            "action":"turn_off","dry_run":dry_run,"caused_by":Uuid::now_v7()})).await;
+        assert_eq!(answer["reason"],"tainted_causal_chain","{answer}");
+    }
+
     // Routines and scenes are what the promise says they are.
     for tool in ["list_routines", "list_scenes"] {
         let (failed, body) = call(&assistant, tool, json!({})).await;
@@ -307,8 +332,8 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
     let (failed, body) = call(&assistant, "hub_status", json!({})).await;
     assert!(!failed, "{body}");
     assert!(
-        body["integrations"].as_array().is_some_and(|list| !list.is_empty())
-            || body["integrations_running"].as_u64().is_some_and(|n| n > 0),
+        body["integrations"].as_array().is_some_and(|list| !list.is_empty()
+            && list.iter().all(|item| item["name"].is_string() && item.get("message").is_none())),
         "the hub runs the sun integration, but the assistant was told there are none: {body}"
     );
 
@@ -354,15 +379,17 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
     // Register additional protected kinds (cover, blind, valve, alarm) alongside the lock and lamp.
     let bus = daemon.bus();
     let owner = PrincipalId::new("/adapters/sim-assistant-home").unwrap();
-    for name in ["cover@1", "blind@1", "valve@1", "security_system@1"] {
+    for name in ["blind@1", "valve@1", "security_system@1"] {
         let _ = bus.schemas().register(
             Schema::new(schema(name), json!({ "type": "object" }))
                 .with_retained(true)
                 .with_safety(SafetyClass::Critical),
         );
     }
+    let garage = p("/home/garage/garage-door");
+    bus.emit(Event::fact(bus.paths().resolve(&garage).unwrap(), garage, schema("cover@1"),
+        json!({ "state": "closed", "position": 0.0 }), owner.clone(), Origin::Adapter)).unwrap();
     for (path, s, state) in [
-        ("/home/garage/garage-door", "cover@1", json!({ "state": "closed", "position": 0.0 })),
         ("/home/hall/hall-blind", "blind@1", json!({ "state": "closed", "position": 0.0 })),
         ("/home/garden/garden-valve", "valve@1", json!({ "active": false })),
         ("/home/hall/alarm", "security_system@1", json!({ "state": "disarmed" })),
@@ -409,9 +436,9 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
     let admin = McpServer::try_new(url.as_str(), admin_token.as_str()).unwrap();
 
     // Assistant: everyday Lamp keeps its actions; protected devices advertise NO control actions.
-    let (failed, listed) = call(&assistant, "list_devices", json!({})).await;
+    let (failed, listed) = call(&assistant, "list_devices", json!({"include_actions":true})).await;
     assert!(!failed, "{listed}");
-    let devices = listed["devices"].as_array().unwrap();
+    let devices = listed["items"].as_array().unwrap();
     let lamp = devices.iter().find(|d| d["name"] == "Lamp").expect("Lamp listed");
     assert_eq!(lamp["can"], json!(["turn_on", "turn_off", "toggle"]), "{lamp}");
     for protected_name in ["Front Door", "Garage Door", "Hall Blind", "Garden Valve", "Alarm"] {
@@ -426,33 +453,36 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
         );
     }
 
-    // Guest: never sees or gets advertised protected lock/open/close/arm actions.
-    let (failed, guest_listed) = call(&guest, "list_devices", json!({})).await;
-    assert!(!failed, "{guest_listed}");
-    for dev in guest_listed["devices"].as_array().unwrap() {
-        let can = dev["can"].as_array().unwrap();
-        for forbidden in ["lock", "unlock", "open", "close", "arm_home", "arm_away", "arm_night", "disarm"] {
-            assert!(
-                !can.contains(&json!(forbidden)),
-                "guest must not be advertised {forbidden}: {dev}"
-            );
+    // Human credentials cannot be used through either RPC entry point.
+    let family = daemon.state_store().mint_principal(
+        PrincipalId::new("/principals/family").unwrap(), PrincipalRole::Family, "Family",
+    ).unwrap().bearer_token;
+    for denied in [&guest, &admin, &McpServer::new(&url, &family)] {
+        assert!(call(denied, "list_devices", json!({})).await.0);
+        for method in ["server/discover", "initialize"] {
+            let raw = json!({"jsonrpc":"2.0","id":1,"method":method}).to_string();
+            assert_eq!(denied.handle_raw_message(&raw).await.unwrap().error.unwrap().code, -32001);
         }
     }
-
-    // Admin: protected devices DO advertise their full actions.
-    let (failed, admin_listed) = call(&admin, "list_devices", json!({})).await;
-    assert!(!failed, "{admin_listed}");
-    let admin_devices = admin_listed["devices"].as_array().unwrap();
-    let admin_door = admin_devices
-        .iter()
-        .find(|d| d["name"] == "Front Door")
-        .expect("Front Door listed for admin");
-    assert_eq!(admin_door["can"], json!(["lock", "unlock"]), "{admin_door}");
-    let admin_garage = admin_devices
-        .iter()
-        .find(|d| d["name"] == "Garage Door")
-        .expect("Garage Door listed for admin");
-    assert_eq!(admin_garage["can"], json!(["set_position", "open", "close"]), "{admin_garage}");
-
+    for token in [&admin_token, &family, &guest_token] {
+        let server = Arc::new(McpServer::new(&url,token));
+        let denied = server.serve(tokio::io::empty(),tokio::io::sink()).await.unwrap_err();
+        assert_eq!(denied.kind(),std::io::ErrorKind::PermissionDenied);
+    }
+    for token in [admin_token, family] {
+        let dev = McpServer::stdio(url.clone(), token, true, true).unwrap();
+        assert!(call(&dev, "list_devices", json!({})).await.0);
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_device_request","arguments":{"path":"/home/entry/front-door","schema":"lock@1","payload":{"locked":false}}}}"#, "\n");
+        let (out, mut reader) = tokio::io::duplex(65536);
+        Arc::new(dev).serve(input.as_bytes(), out).await.unwrap();
+        let mut line = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["status"], "denied", "{reply}");
+    }
+    let guest = totem_client::TotemClient::new(&url, Some(guest_token)).unwrap();
+    assert!(guest.list_devices().await.unwrap().devices.iter().all(|d| d.name != "Front Door"));
     daemon.shutdown().await.unwrap();
 }

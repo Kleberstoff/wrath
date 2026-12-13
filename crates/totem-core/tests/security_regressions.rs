@@ -970,7 +970,8 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
             name: "parent".to_string(),
             version: "0.1.0".to_string(),
             principal: parent_p.clone(),
-            principal_kind: PrincipalKind::LlmAgent,
+            // A restricted parent that may still delegate. LLM parents cannot spawn at all.
+            principal_kind: PrincipalKind::ExternalUntrusted,
             subscriber_class: SubscriberClass::Agent,
             owned_prefix: p("/adapters/parent"),
             is_policy_adapter: false,
@@ -998,6 +999,12 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
             sandbox: vec![SandboxCapability::Egress(EgressRule::HostPattern {
                 hosts: vec!["api.example.com".to_string()],
             })],
+        },
+    });
+    let agent = Arc::new(IdleAdapter {
+        manifest: AdapterManifest {
+            principal_kind: PrincipalKind::LlmAgent,
+            ..parent.manifest.clone()
         },
     });
     supervisor.start_root_adapter(parent).unwrap();
@@ -1042,12 +1049,21 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         },
     });
 
+    let agent_bus = EventBus::new("no-agent-spawn");
+    let restricted = Supervisor::new(agent_bus);
+    restricted.start_root_adapter(agent).unwrap();
+    assert!(matches!(
+        restricted.spawn_child_adapter(&parent_p, child.clone()),
+        Err(CoreError::Denied(detail)) if detail.contains("Spawn")
+    ));
+    restricted.shutdown_all();
+
     let handle = supervisor.spawn_child_adapter(&parent_p, child).unwrap();
     let child_p = handle.principal.clone();
 
     // 1. Inherited SubscriberClass & PrincipalKind from Agent parent!
     assert_eq!(handle.effective_subscriber_class, SubscriberClass::Agent);
-    assert_eq!(handle.effective_principal_kind, PrincipalKind::LlmAgent);
+    assert_eq!(handle.effective_principal_kind, PrincipalKind::ExternalUntrusted);
     assert_eq!(bus.grants().subscriber_class(&child_p), SubscriberClass::Agent);
 
     // 2. LocalOnly ∩ HostPattern == None (empty sandbox)!
@@ -1073,7 +1089,7 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         schema_ephemeral: false,
         schema_safety: SafetyClass::Critical,
         thing_mounted_at: Some(parent_created_at - chrono::Duration::seconds(5)),
-        provenance: Provenance::from_origin(Origin::LlmDerived),
+        provenance: Provenance::from_origin(Origin::ExternalUntrusted),
         hop_count: 1,
         now: Utc::now(),
     });
@@ -1096,7 +1112,7 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         schema_ephemeral: false,
         schema_safety: SafetyClass::Critical,
         thing_mounted_at: bus.paths().mounted_at(newly_mounted_tid, &p("/zone/new-unit")),
-        provenance: Provenance::from_origin(Origin::LlmDerived),
+        provenance: Provenance::from_origin(Origin::ExternalUntrusted),
         hop_count: 1,
         now: Utc::now(),
     });
@@ -1131,7 +1147,7 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         schema_ephemeral: false,
         schema_safety: SafetyClass::Critical,
         thing_mounted_at: Some(parent_created_at - chrono::Duration::seconds(5)),
-        provenance: Provenance::from_origin(Origin::LlmDerived),
+        provenance: Provenance::from_origin(Origin::ExternalUntrusted),
         hop_count: 1,
         now: Utc::now(),
     });
@@ -2301,26 +2317,7 @@ async fn m8_stream_capability_token_enforces_target_and_schema_scope_and_crypto(
     ));
 
     // Session opened via AdapterContext enforces token scope on emit, subscribe, list_paths, list_schemas!
-    let (tx, rx) = oneshot::channel();
-    supervisor
-        .start_root_adapter(Arc::new(ContextCaptureAdapter {
-            manifest: AdapterManifest {
-                name: "gw".to_string(),
-                version: "0.1.0".to_string(),
-                principal: principal("/adapters/gw"),
-                principal_kind: PrincipalKind::Adapter,
-                subscriber_class: SubscriberClass::Standard,
-                owned_prefix: p("/adapters/gw"),
-                is_policy_adapter: false,
-                schemas_emitted: vec![],
-                schemas_accepted: vec![],
-                bus_grants: vec![],
-                sandbox: vec![],
-            },
-            tx: parking_lot::Mutex::new(Some(tx)),
-        }))
-        .unwrap();
-    let gw_ctx = rx.await.unwrap();
+    let gw_ctx = gateway(&supervisor).await;
     let session = gw_ctx.open_session(&scoped_tok).unwrap();
 
     // Out-of-scope emit -> Denied!
@@ -4277,5 +4274,219 @@ async fn tear_bug5_expired_token_does_not_kill_established_stream_but_revocation
         "revoking the stream's own grants must terminate it immediately"
     );
 
+    supervisor.shutdown_all();
+}
+
+async fn gateway(supervisor: &Arc<Supervisor>) -> AdapterContext {
+    let (tx, rx) = oneshot::channel();
+    supervisor
+        .start_root_adapter(Arc::new(ContextCaptureAdapter {
+            manifest: AdapterManifest {
+                name: "gw".to_string(),
+                version: "0.1.0".to_string(),
+                principal: principal("/adapters/gw"),
+                principal_kind: PrincipalKind::Adapter,
+                subscriber_class: SubscriberClass::Standard,
+                owned_prefix: p("/adapters/gw"),
+                is_policy_adapter: false,
+                schemas_emitted: vec![],
+                schemas_accepted: vec![],
+                bus_grants: vec![],
+                sandbox: vec![],
+            },
+            tx: parking_lot::Mutex::new(Some(tx)),
+        }))
+        .unwrap();
+    rx.await.unwrap()
+}
+
+#[tokio::test]
+async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
+    use totem_core::safety::{ActionGate, PolicyRefusal};
+    let bus = EventBus::new("approval-and-cas");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let ctx = gateway(&supervisor).await;
+    let agent = principal("/principals/agent");
+    let other = principal("/principals/other");
+    let owner = PrincipalId::root();
+    let source = principal("/adapters/feed");
+    let grants = bus.grants();
+    grants.set_policy_active(true);
+    for (who, kind) in [(&agent, PrincipalKind::LlmAgent), (&other, PrincipalKind::Human),
+        (&source, PrincipalKind::ExternalUntrusted), (&owner, PrincipalKind::Human)] {
+        grants.register_principal(who.clone(), kind, SubscriberClass::Standard);
+        allow_all(&bus, who);
+    }
+    grants.set_critical_rule(agent.clone(), totem_core::CriticalRule::Never);
+    let command = reg_schema(&bus, "switch@1");
+    let path = p("/home/freezer");
+    let id = bus.paths().register(path.clone(), vec![command.clone()], vec![command.clone()]).unwrap();
+    let token = grants.mint_stream_token(&agent, GrantTarget::PathGlob(PathGlob::any()),
+        SchemaPattern::Any, 300).unwrap();
+    let session = ctx.open_session(&token).unwrap();
+    let change = || Event::request(id, path.clone(), command.clone(), json!({"on":false}),
+        300_000, owner.clone(), Origin::Human);
+    let asks = bus.subscribe(Route::observer(owner.clone(), SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Exact(SchemaName::grant_ask())),
+        DeliveryClass::Reliable { capacity: 4 }));
+    let device = bus.subscribe(Route::new(owner.clone(), SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(command.clone())),
+        DeliveryClass::Reliable { capacity: 4 }));
+    bus.protect_load(id, true).unwrap();
+    let preview = session.preview(change()).unwrap();
+    assert_eq!(preview.gate, ActionGate::Ask { explicit: true, ttl_ms: 300_000 });
+    assert!(matches!(session.request(change()).await.unwrap().kind, EventKind::Rejection { .. }));
+    let feed = reg_schema(&bus, "feed.entry@1");
+    let feed_path = p("/feed/entry");
+    let feed_id = bus.paths().register(feed_path.clone(), vec![feed.clone()], vec![]).unwrap();
+    let parent = bus.emit(Event::fact(feed_id, feed_path.clone(), feed.clone(), json!({}), source, Origin::Human)).unwrap();
+    let mut derived = Event::fact(feed_id, feed_path, feed, json!({}), other.clone(), Origin::Human);
+    derived.causality.caused_by = Some(parent);
+    let mut tainted = change();
+    tainted.causality.caused_by = Some(bus.emit(derived).unwrap());
+    assert_eq!(session.preview(tainted.clone()).unwrap().gate,
+        ActionGate::Refuse { refusal: PolicyRefusal::TaintedCausalChain });
+    let rejected = session.request_approval(tainted, "Defrost".into()).await.unwrap();
+    assert!(matches!(rejected.kind, EventKind::Rejection { .. }));
+    assert!(asks.try_recv().is_none() && device.try_recv().is_none());
+
+    let mut waiting = std::pin::pin!(session.request_approval(change(), "Defrost".into()));
+    let raised = tokio::select! {
+        result = &mut waiting => panic!("no approval: {result:?}"),
+        raised = asks.recv() => raised.unwrap(),
+    };
+    let ask: GrantAskPayload = serde_json::from_value(raised.event.payload).unwrap();
+    assert_eq!(ask.reason, "Defrost");
+    assert!(matches!(session.preview(change()), Err(CoreError::Denied(_))));
+    assert_eq!(bus.pending_ask_count(), 1);
+    let answer = GrantApprovalPayload { approval_id: ask.approval_id, correlation_id: ask.correlation_id,
+        payload_hash: ask.payload_hash, expires_at: ask.expires_at, approved: true, reason: None };
+    for wrong in [&agent, &other] {
+        assert!(bus.submit_approval(wrong, answer.clone()).is_err());
+    }
+    assert!(device.try_recv().is_none());
+    bus.submit_approval(&owner, answer.clone()).unwrap();
+    assert!(bus.submit_approval(&owner, answer).is_err());
+    let delivered = tokio::select! {
+        result = &mut waiting => panic!("not delivered: {result:?}"),
+        sent = device.recv() => sent.unwrap().event,
+    };
+    assert_eq!(delivered.emitter, agent);
+    assert!(delivered.provenance.llm_derived);
+    bus.emit(Event::response_to(&delivered, command.clone(), json!({"on":false}), owner.clone(), Origin::Human)).unwrap();
+    assert!(matches!(waiting.await.unwrap().kind, EventKind::Response { .. }));
+    assert_ne!(bus.state_revision(id), preview.revision);
+
+    bus.protect_load(id, false).unwrap();
+    let expected = session.preview(change()).unwrap().revision;
+    bus.emit(Event::fact(id, path.clone(), command.clone(), json!({"on":true}), owner.clone(), Origin::Human)).unwrap();
+    let stale = session.compare_and_request(change(), expected).await.unwrap();
+    assert!(matches!(stale.kind, EventKind::Rejection { reason: RejectionReason::Denied { detail }, .. }
+        if detail == PolicyRefusal::RevisionConflict.to_string()));
+    while let Some(sent) = device.try_recv() {
+        assert!(!matches!(sent.event.kind, EventKind::Request { .. }));
+    }
+
+    // Same race as pure_kernel_simulation: an ordinary Ask cannot authorize
+    // a load the owner protects while deciding.
+    grants.add_grant(Grant::new(agent.clone(), BusAction::Request,
+        GrantTarget::Thing(id), SchemaPattern::Exact(command.clone()),
+        GrantEffect::Ask, owner.clone())).unwrap();
+    let mut ordinary = std::pin::pin!(session.request(change()));
+    let raised = tokio::select! {
+        result = &mut ordinary => panic!("no ordinary approval: {result:?}"),
+        raised = asks.recv() => raised.unwrap(),
+    };
+    let ask: GrantAskPayload = serde_json::from_value(raised.event.payload).unwrap();
+    bus.protect_load(id,true).unwrap();
+    bus.submit_approval(&owner, GrantApprovalPayload {
+        approval_id:ask.approval_id,correlation_id:ask.correlation_id,
+        payload_hash:ask.payload_hash,expires_at:ask.expires_at,approved:true,reason:None,
+    }).unwrap();
+    let answer = tokio::select! {
+        answer = &mut ordinary => answer.unwrap(),
+        delivery = device.recv() => panic!("stale approval released a command: {delivery:?}"),
+    };
+    assert!(matches!(answer.kind, EventKind::Rejection { reason: RejectionReason::Denied { detail }, .. }
+        if detail == PolicyRefusal::GrantDenied.to_string()));
+    assert!(device.try_recv().is_none());
+    supervisor.shutdown_all();
+}
+
+#[tokio::test]
+async fn only_confirmed_scalar_changes_get_one_scoped_undo_and_a_press_invalidates_it() {
+    let bus = EventBus::new("undo");
+    bus.install_safety(&[], &[("media_player", "title")], &[("switch@1", "on")]);
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let ctx = gateway(&supervisor).await;
+    let adapter = ctx.principal().clone();
+    allow_all(&bus, &adapter);
+    let agent = principal("/principals/assistant");
+    let other = principal("/principals/another");
+    for who in [&agent, &other] {
+        bus.grants().register_principal(who.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        allow_all(&bus, who);
+    }
+    let session = |who| ctx.open_session(&bus.grants().mint_stream_token(who, GrantTarget::PathGlob(PathGlob::any()),
+        SchemaPattern::Any, 300).unwrap()).unwrap();
+    let assistant = session(&agent);
+    let second = session(&other);
+    let path = p("/adapters/gw/light");
+    let switch = SchemaName::parse("switch@1").unwrap();
+    bus.schemas().register(Schema::new(switch.clone(), json!({})).with_retained(true)).unwrap();
+    let id = ctx.register_thing(path.clone(), vec![switch.clone()], vec![switch.clone()]).unwrap();
+    let change = || Event::request(id, path.clone(), switch.clone(), json!({"on":true}),
+        5_000, adapter.clone(), Origin::Human);
+    let report = || Event::fact(id, path.clone(), switch.clone(), json!({"on":false}),
+        adapter.clone(), Origin::PhysicalControl);
+    // A forged origin on an ordinary report has no effect.
+    ctx.emit(report()).unwrap();
+    let sink = ctx.subscribe(RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(switch.clone()))
+        .with_retained(false), DeliveryClass::Latest { capacity: 8 });
+    assert!(assistant.preview(change()).unwrap().active_override.is_none());
+    let media = reg_schema(&bus, "media_player@1");
+    let mut linked = change();
+    linked.causality.caused_by = Some(ctx.emit(Event::fact(id, path.clone(), media,
+        json!({"title":"External text"}), adapter.clone(), Origin::Adapter)).unwrap());
+    assert!(matches!(assistant.preview(linked).unwrap().gate, totem_core::safety::ActionGate::Refuse {
+        refusal: totem_core::safety::PolicyRefusal::TaintedCausalChain }));
+    for round in 0..2 {
+        let request = change();
+        let request_id = request.id;
+        let send = assistant.request(request);
+        let handler = async {
+            let delivered = sink.recv().await.unwrap().event;
+            assert_eq!(delivered.id, request_id);
+            assert!(assistant.undo_handle(request_id).unwrap().is_none());
+            let fact = Event::derived_from(&delivered, id, path.clone(), switch.clone(),
+                json!({"on":true}), EventKind::Fact, adapter.clone(), Origin::Adapter);
+            ctx.emit(fact).unwrap();
+            ctx.emit(Event::response_to(&delivered, switch.clone(), json!({"on":true}),
+                adapter.clone(), Origin::Adapter)).unwrap();
+        };
+        let (sent, ()) = tokio::join!(send, handler);
+        assert!(matches!(sent.unwrap().kind, EventKind::Response { .. }));
+        let handle = assistant.undo_handle(request_id).unwrap().unwrap();
+        assert!(second.undo_handle(request_id).unwrap().is_none());
+        assert!(second.undo(handle).await.is_err());
+        while sink.try_recv().is_some() {}
+        if round == 0 {
+            let revert = assistant.undo(handle);
+            let handler = async {
+                let delivered = sink.recv().await.unwrap().event;
+                assert_eq!(delivered.payload, json!({"on":false}));
+                ctx.emit(Event::derived_from(&delivered, id, path.clone(), switch.clone(),
+                    json!({"on":false}), EventKind::Fact, adapter.clone(), Origin::Adapter)).unwrap();
+                ctx.emit(Event::response_to(&delivered, switch.clone(), json!({}),
+                    adapter.clone(), Origin::Adapter)).unwrap();
+            };
+            let (outcome, ()) = tokio::join!(revert, handler);
+            assert!(matches!(outcome.unwrap().kind, EventKind::Response { .. }));
+            while sink.try_recv().is_some() {}
+        } else {
+            ctx.report_physical_control(report()).unwrap();
+        }
+        assert!(assistant.undo(handle).await.is_err());
+    }
     supervisor.shutdown_all();
 }

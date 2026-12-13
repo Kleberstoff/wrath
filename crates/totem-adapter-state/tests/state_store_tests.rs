@@ -14,7 +14,7 @@ use totem_adapter_flow::{
     FlowRemoveRequest, FlowSpec, FlowUpsertRequest, TransformSpec, TriggerRoute,
 };
 use totem_adapter_state::{
-    restore_state_into_bus, MintedPrincipal, PersistedThingMount, PrincipalRecord, PrincipalRole,
+    restore_state_into_bus, MintedPrincipal, PersistedThingMount, PrincipalRecord, PrincipalRole, RoleGrants,
     StartupRestoreReport, StateAdapter, StateConfig, StateStorage, StateStore,
 };
 use totem_core::{
@@ -308,6 +308,8 @@ fn restores_thing_pinned_grants_rebound_to_the_runtime_identity() {
         .get(&mount.thing_id)
         .expect("runtime identity");
 
+    assert_eq!(bus.grants().household_role(&owner), Some(PrincipalRole::Family));
+    assert_eq!(bus.grants().critical_rule(&owner), Some(PrincipalRole::Family.critical_rule()));
     let restored = bus.grants().list_for_principal(&owner);
     assert!(report.grants_restored >= 1);
     assert!(restored
@@ -869,4 +871,25 @@ fn an_assistant_may_change_what_lives_in_the_hub_within_its_one_budget() {
         );
         assert_eq!(budget_of(&name), Some(switch_budget), "{name} shares the one budget");
     }
+}
+
+#[test]
+fn assistants_read_integration_status_but_not_system_or_bus_details() {
+    let bus = EventBus::new("system-read");
+    let agent = principal("/principals/assistant");
+    install_role_grants(&bus,&agent,PrincipalRole::Agent);
+    let receives = |at:&str, name:&str| {
+        matches!(bus.grants().evaluate(&GrantCheck {
+            principal:&agent, subscriber_class:SubscriberClass::Agent, action:BusAction::Receive,
+            thing_id:ThingId::mint(),path:&path(at),schema:&schema(name),
+            schema_ephemeral:false,schema_safety:SafetyClass::Standard,thing_mounted_at:None,
+            provenance:Provenance::from_origin(Origin::Adapter),hop_count:1,now:Utc::now(),
+        }), GrantDecision::Allow {..})
+    };
+    assert!(receives("/system/integrations/hue","integration.status@1"));
+    assert!(!receives("/system/integrations/hue","integration.status@2"));
+    assert!(!receives("/system/integrations/hue","state@1"));
+    assert!(!receives("/system/other","integration.status@1"));
+    assert!(!receives("/system/bus","grant.ask@1"));
+    assert!(!receives("/system","state@1"));
 }

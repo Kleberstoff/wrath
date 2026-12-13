@@ -1101,6 +1101,7 @@ pub struct GrantCheck<'a> {
 /// Reason a grant check was denied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyReason {
+    AgentCeiling,
     EphemeralRestricted,
     ExplicitDeny { grant_id: Uuid },
     TaintedLlmBlocked { grant_id: Uuid },
@@ -1122,6 +1123,7 @@ pub enum DenyReason {
 impl fmt::Display for DenyReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AgentCeiling => write!(f, "an agent cannot administer the hub"),
             Self::EphemeralRestricted => {
                 write!(f, "ephemeral schema cannot be delivered to storage or agent subscribers")
             }
@@ -1157,7 +1159,7 @@ impl fmt::Display for DenyReason {
 /// set it. It is applied after the principal's grants have chosen a winner, so it holds whatever
 /// those grants say and however specific they are (a grant pinned to one Thing included). A
 /// principal without a rule keeps the plain grant decision and the newly-mounted protection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CriticalRule {
     /// The hub's owner, or someone the owner trusts like themselves: reads, acts on and approves
@@ -1306,6 +1308,17 @@ impl GrantTable {
             }),
             token_secret,
         }
+    }
+
+    /// Bind the host's household role, classification and safety ceiling atomically.
+    pub fn register_household(&self, principal: PrincipalId, role: crate::household::PrincipalRole) {
+        let mut guard = self.state.write();
+        guard.kernel.register_household(principal.clone(), role);
+        guard.ensure_epoch_channel(&principal);
+    }
+
+    pub fn household_role(&self, principal: &PrincipalId) -> Option<crate::household::PrincipalRole> {
+        self.state.read().kernel.household_role(principal)
     }
 
     /// Registers a principal's authoritative [`PrincipalKind`] and fixed [`SubscriberClass`] (C3, C4, C5).

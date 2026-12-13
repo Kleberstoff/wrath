@@ -15,6 +15,7 @@
 //! and a confirmed `scene.remove.response@1` names the Scene it removed.
 
 mod principal;
+pub mod policy;
 mod restore;
 mod scene_change;
 mod store;
@@ -39,7 +40,7 @@ use totem_adapter_sdk::totem_core::{
     SubscriberClass,
 };
 
-pub use principal::{PrincipalRecord, PrincipalRole};
+pub use principal::{PrincipalRecord, PrincipalRole, RoleGrants};
 pub use restore::{restore_state_into_bus, StartupRestoreReport};
 pub use store::{
     MintedPrincipal, PersistedThingMount, StateStorage, StateStore, PRINCIPAL_TOKEN_BYTES,

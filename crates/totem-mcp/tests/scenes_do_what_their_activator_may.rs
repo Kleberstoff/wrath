@@ -450,7 +450,30 @@ async fn a_scene_does_for_each_role_exactly_what_that_role_may_do_directly() {
 
     for (who, role, token) in &tokens {
         let server = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
-        let direct = directly(&server, &owner, &ids).await;
+        let direct = if *role == Some(PrincipalRole::Agent) {
+            directly(&server, &owner, &ids).await
+        } else {
+            // Non-agent principals are refused at MCP. Compare their scene
+            // against the actual hub's direct plan for each same setting.
+            assert!(server.handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).await.unwrap().error.is_some());
+            let me = TotemClient::new(&url, Some(token.clone())).unwrap();
+            let mut planned = BTreeMap::new();
+            for s in settings() {
+                use totem_core::safety::ActionGate;
+                let plan = me.preview_request(&SubmitRequestBody {
+                    path:p(s.path), schema:schema(s.schema), payload:s.payload,
+                    deadline_ms:15000, caused_by:None,
+                }).await;
+                let came = match plan.map(|p|p.gate) {
+                    Ok(ActionGate::Allow) => Came::Done,
+                    Ok(ActionGate::Ask {..}) => Came::WaitsForApproval,
+                    Ok(ActionGate::Refuse {..}) | Err(ClientError::Api { status:403, .. }) => Came::Refused,
+                    other => panic!("{other:?}"),
+                };
+                planned.insert(s.path.to_string(), came);
+            }
+            planned
+        };
         // What each role may do directly, as `docs/security.md` promises.
         for (path, came) in &direct {
             let expected = match role {
@@ -481,7 +504,21 @@ async fn a_scene_does_for_each_role_exactly_what_that_role_may_do_directly() {
             }
             // The assistant, through its own tool: what was left out is named, with why.
             Some(PrincipalRole::Agent) => {
+                let before = owner.list_devices().await.unwrap();
+                let preview = call(&server, "activate_scene", json!({"scene":"Everything","dry_run":true})).await;
+                assert_eq!(preview["outcome"],"dry_run_preview","{preview}");
+                assert_eq!(owner.list_devices().await.unwrap(),before,"preview changed a device");
+                assert!(owner.list_approvals().await.unwrap().approvals.is_empty());
+                let predicted: BTreeMap<_,_> = [("would_apply",Came::Done),("excluded",Came::Refused)].into_iter()
+                    .flat_map(|(key, came)|preview[key].as_array().unwrap().iter()
+                        .map(move |entry|(entry["path"].as_str().unwrap().to_string(),came))).collect();
+                assert_eq!(predicted,direct,"{preview}");
                 let body = call(&server, "activate_scene", json!({ "scene": "Everything" })).await;
+                let confirmed: std::collections::BTreeSet<_> = body["applied"].as_array().unwrap()
+                    .iter().map(|item|item["path"].as_str().unwrap()).collect();
+                let expected: std::collections::BTreeSet<_> = preview["would_apply"].as_array().unwrap()
+                    .iter().map(|item|item["path"].as_str().unwrap()).collect();
+                assert_eq!(confirmed,expected);
                 let left_out: BTreeMap<String, String> = body["left_out"]
                     .as_array()
                     .unwrap_or_else(|| panic!("the scene's answer names nothing it left out: {body}"))

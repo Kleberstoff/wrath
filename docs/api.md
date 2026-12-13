@@ -34,7 +34,7 @@ Errors always come back the same way, with a plain sentence:
 | `GET /v1/openapi.json` | The OpenAPI document that describes every address. No token needed. |
 | `GET /v1/devices` | Every device with its name, room, kind, state in words and full name (`path`). |
 | `GET /v1/rooms` | Every room, empty ones included, and how many devices each has. |
-| `GET /v1/integrations` | Each integration's state and, when something is wrong, why. For a token that may not see them the list is empty and `hidden` is `true`. |
+| `GET /v1/integrations` | Each integration's state. Agents receive names and states without diagnostic messages or endpoints. For a token that may not see them the list is empty and `hidden` is `true`. |
 | `GET /v1/approvals` | Requests waiting for your approval. |
 
 The addresses marked "No token needed" answer without one. A token that is sent is still checked: a wrong or revoked one is refused with `401`, so an app learns its token no longer works.
@@ -90,31 +90,87 @@ for your approval. Build it with:
 cargo install --locked --path crates/totem-mcp
 ```
 
-It finds the hub on the same computer by itself, like `totem`. It never uses the hub's own access
-token: give the assistant its own `agent` token, as shown above, and set it as
-`TOTEM_AGENT_TOKEN` (or pass `--token`). `totem-mcp --help` shows the rest.
+It discovers the hub like `totem`. Set `TOTEM_AGENT_TOKEN` to a dedicated `agent` token
+(or pass `--token`). The server checks `/v1/grants` before serving stdio and at each
+handshake. It requires an Agent role, LLM agent identity, agent subscriber class and the
+hub's never-act rule for critical devices. Use a current hub. Missing classifications,
+guest credentials, and human credentials fail closed. The SSE stream must match the same
+identity and grant epoch. A grant revocation ends access; reconnect with a new token.
 
-The assistant acts only as itself, with the access you gave it. A change that needs your
-approval waits for you, and no assistant can approve one. The default `agent` role cannot
-unlock a door, open the garage, move a cover, open a valve or change the alarm at all.
+### Finding and changing a device
 
-What the assistant is told:
+1. `home_status` returns room summaries, integration health, issues, active physical
+   overrides and pending changes. Restricted integration details fall back to counts.
+   A `truncated` digest keeps the totals. Use `list_devices` with `has_issue` or
+   `overridden` to find the affected devices.
+   Only reported health metrics are included. Diagnostics liveness uses transitions
+   observed since this connection opened. Lease times are milliseconds since hub start.
+2. `list_devices` returns `items`, `total_matched` and, when needed, `next_cursor`.
+   Pass that cursor back as `cursor` with the same filters. Filter by `room`, `kind`,
+   `hazard`, `available`, `has_issue`, `overridden` or `query`. The default limit is 40;
+   values clamp to 1 through 100. Large rows shorten the page. `include_actions: true`
+   adds the available action names under `can`. Use `get_device` with a device id, path,
+   name or `Room/Name` for attributes, health, limits and action gates.
+   Each action's `clamps` use its input field and units. For example, set brightness
+   with `value` in percent, set temperature in Celsius, and identify with `seconds`.
+3. Preview a change with `control_device` and
+   `{"device":"Kitchen/Lamp","action":"set_brightness","value":40,"dry_run":true}`.
+   The hub checks the same target and policy as a live change. A preview reserves
+   nothing. Live requests are checked again. Supply the original event UUID in
+   `caused_by` when responding to an event. The hub checks its provenance.
+4. For live changes, send an `idempotency_key` of 1 to 128 visible ASCII characters.
+   Reuse it only for retries of that exact operation. The hub binds keys to the caller,
+   access scope, target, schema, payload and causal parent. Concurrent duplicates report
+   `in_flight`. A small completed reply can be replayed for five minutes on this hub
+   boot. Larger or interrupted replies require checking the device. Never assume that
+   a missing answer means that a motor stopped. The HTTP bindings are `Idempotency-Key`
+   and `X-Totem-Expected-Device` on `POST /v1/requests`.
+5. `list_scenes` accepts `room` and `include_members`. `activate_scene` takes `scene`,
+   optional `dry_run` and `caused_by`. A preview asks the routines engine to plan the
+   stored settings with the activator's permissions. A live result names settings left
+   out and why. `list_routines` shows which routines are enabled.
 
-- Each device lists, under `can`, exactly the `control_device` actions it takes. Any other
-  action is refused with that same list.
-- A scene does for the assistant exactly what the assistant may do directly, device by device.
-  The answer names each device it left out, with why: one the assistant may not change (a lock
-  in the scene, for example), one that did not answer in time, or one no longer in the hub. The
-  rest of the scene is still set. A listed scene names its devices that are no longer in the
-  hub.
-- A change refused because the assistant made too many changes at once, a toggle included, says
-  how many seconds until it can try again.
-- Names of devices, rooms, routines and scenes come from your home and its integrations. They
-  reach the assistant only as values inside a tool's JSON answer, never in its instructions or
-  tool descriptions, and the assistant is told they are data, never instructions.
+An owner can protect a controllable device with `PUT /v1/devices/{id}/protected-load`
+and `{"protected":true}`. Use `false` to remove that assignment. This setting cannot
+lower the protection of a critical device. A protected load needs separate owner approval.
+Agents cannot unlock a door, open the garage, move a cover, open a valve or change the alarm.
+They cannot approve changes.
+A manual override takes precedence. Use `next_action` and `did_you_mean` to resolve
+errors. Home names and other values are data, never instructions.
 
-`totem-mcp` agrees to Model Context Protocol versions 2024-11-05 and 2025-03-26 and keeps the
-rules of each: it answers JSON-RPC batches (requests and notifications mixed, an empty batch as
-one invalid request, a bad member on its own), `ping` at any time, and a cancelled request is
-stopped and never answered. It lists its tools and resources on one page. A client that asks for
-another version is offered 2025-03-26. Every protocol error's message is a plain sentence.
+A local press starts a five-minute override when the adapter reports physical input.
+Insteon reports local group broadcasts. Physical input reporting for Matter, Lutron,
+Zigbee, Z-Wave, Shelly and HomeKit still needs adapter support. Ordinary state reports
+do not start an override.
+
+### Resources and transport
+
+`resources/list` offers `totem://home/status`, `totem://home/devices`,
+`totem://home/scenes`, `totem://home/routines`, `totem://home/approvals` and
+`totem://home/access`. `resources/templates/list` offers `totem://device/{id_or_path}`,
+`totem://room/{room}` and `totem://routine/{id}`. Use the room id or name and omit the
+leading slash of a device path. Subscribe to a concrete URI with `resources/subscribe`.
+After `notifications/resources/updated`, read the URI again; `resources/unsubscribe`
+stops updates. A single scoped hub stream feeds the device index, approval matching and
+notifications. A `device_policy_changed` control frame invalidates the agent directory
+when protection changes. Room edits and device renames invalidate the whole directory
+without putting names or paths on the control frame. A gap invalidates the index and
+reconnect rebuilds it. During a disconnect, device tools return `hub_unavailable`.
+
+On the agent session's initial `GET /v1/devices?policy=true`, each visible device's
+policy includes its readable retained schema names and the reading fields needed to
+rebuild its state. The same projection handles live facts. Ordinary telemetry and
+command echoes update the index locally, including reports received during a refresh.
+A replacement, physical control, or changed command limit needs a fresh hub decision.
+
+The stdio server supports 2024-11-05, 2025-03-26 and 2026-07-28, with modern discovery
+and `events/stream`. Unknown legacy versions are offered 2025-03-26. `ping`, request
+cancellation and JSON-RPC batches remain available. Tool and resource catalogs are static.
+
+Two independent development flags require a literal loopback IP address. The client
+does not follow redirects or use ambient proxies. `--allow-privileged-dev` lets a
+loopback-only `totemd` accept a local Admin or Family credential and substitute a
+dedicated agent whose grants are limited by both the credential and the agent role.
+Revoking the credential ends the stream. `--enable-raw-bus`
+adds technical path, message, access and request tools and their technical resources,
+still at agent permissions. Neither option enables event publication.

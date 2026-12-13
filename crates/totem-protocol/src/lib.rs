@@ -18,6 +18,8 @@ pub mod integration_admin;
 pub use integration_admin::*;
 pub mod error_logs;
 pub use error_logs::*;
+pub mod readings;
+pub mod safety;
 pub mod rooms;
 pub use rooms::*;
 
@@ -236,6 +238,38 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DevicesResponse {
     pub devices: Vec<Device>,
+    /// Effective command gates by UUID, for callers requesting policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<DevicePolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct DevicePolicy {
+    /// Readable retained inputs for the agent's live projection, by schema family.
+    /// Absent from ordinary listings. Never expose these as tool output.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub readings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Only these readable facts can replace a retained reading. In particular,
+    /// a momentary button press is not a new device state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained: Option<Vec<SchemaName>>,
+    pub hazard: safety::HazardClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_override: Option<safety::HumanOverrideLease>,
+    pub id: Uuid,
+    pub commands: Vec<CommandPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CommandPolicy {
+    pub schema: SchemaName,
+    pub plan: safety::ActuationPlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetProtectedLoad {
+    pub protected: bool,
 }
 
 /// One room, returned by `GET /v1/rooms`.
@@ -274,6 +308,8 @@ pub struct EventFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamControl {
+    /// Agent directory invalidation. A missing id means the full projection.
+    DevicePolicyChanged { id: Option<Uuid> },
     Connected {
         principal: PrincipalId,
         grant_epoch: GrantEpoch,
@@ -331,6 +367,14 @@ pub struct EmitEventResponse {
     pub event_id: EventId,
 }
 
+/// Optional request bindings for HTTP callers, checked before submission.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+pub const EXPECTED_DEVICE: &str = "x-totem-expected-device";
+
+pub fn valid_change_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// Request body for `POST /v1/requests`.
 ///
 /// `thing_id` is resolved authoritatively from `path` in the `PathTree` (C1), and
@@ -371,9 +415,23 @@ pub struct SchemasResponse {
     pub schemas: Vec<Schema>,
 }
 
+/// A gateway may require the hub to reject every non-agent session, including
+/// after a change of role. The dev value requests a loopback-only downgrade.
+pub const AGENT_SESSION_HEADER: &str = "x-totem-agent-session";
+pub const AGENT_DEV_SESSION: &str = "local-stdio-dev";
+
 /// Response body for `GET /v1/grants` returning the authenticated principal's own grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GrantsResponse {
+    #[serde(default)]
+    pub role: Option<totem_core::household::PrincipalRole>,
+    /// Absent on older hubs. A client requiring a specific principal must fail closed.
+    #[serde(default)]
+    pub kind: Option<PrincipalKind>,
+    #[serde(default)]
+    pub subscriber_class: Option<SubscriberClass>,
+    #[serde(default)]
+    pub critical_rule: Option<totem_core::CriticalRule>,
     pub principal: PrincipalId,
     pub grant_epoch: GrantEpoch,
     pub grants: Vec<Grant>,
@@ -506,6 +564,7 @@ mod openapi_paths {
     #[utoipa::path(
         get,
         path = "/v1/devices",
+        params(("policy" = Option<bool>, Query, description = "Include effective command gates and revisions")),
         tag = "home",
         security(("bearer_capability" = [])),
         responses(
@@ -586,6 +645,10 @@ mod openapi_paths {
         post,
         path = "/v1/requests",
         tag = "requests",
+        params(
+            ("Idempotency-Key" = Option<String>, Header, description = "Reuse the same key for retries of the same request, for five minutes on this hub boot"),
+            ("X-Totem-Expected-Device" = Option<Uuid>, Header, description = "Refuse if the path now resolves to another device")
+        ),
         request_body = SubmitRequestBody,
         security(("bearer_capability" = [])),
         responses(
@@ -593,11 +656,36 @@ mod openapi_paths {
             (status = 400, description = "Invalid request body, unknown path, or unregistered schema", body = ApiErrorEnvelope),
             (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
             (status = 403, description = "`not_allowed`: this access may not make that change, or no one approved it; also a reserved schema", body = ApiErrorEnvelope),
+            (status = 409, description = "Device replaced, request still in flight, or key used for another change", body = ApiErrorEnvelope),
             (status = 422, description = "`invalid_payload`: the device does not take that payload", body = ApiErrorEnvelope),
             (status = 429, description = "Pending request or ask limit exceeded", body = ApiErrorEnvelope)
         )
     )]
     pub fn submit_request() {}
+
+    #[utoipa::path(
+        post, path = "/v1/requests/preview", tag = "requests",
+        request_body = SubmitRequestBody, security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Current effective gate, limits and state revision without dispatch", body = safety::ActuationPlan),
+            (status = 401, description = "A valid access token is required", body = ApiErrorEnvelope),
+            (status = 403, description = "The target is outside this access", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn preview_request() {}
+
+    #[utoipa::path(
+        put, path = "/v1/devices/{id}/protected-load", tag = "home",
+        params(("id" = Uuid, Path, description = "The device UUID")),
+        request_body = SetProtectedLoad, security(("bearer_capability" = [])),
+        responses(
+            (status = 204, description = "The owner's assignment was saved"),
+            (status = 401, description = "A valid access token is required", body = ApiErrorEnvelope),
+            (status = 403, description = "Only an owner may assign protection", body = ApiErrorEnvelope),
+            (status = 404, description = "Unknown device", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn set_protected_load() {}
 
     #[utoipa::path(
         get,
@@ -700,6 +788,8 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::stream_events,
         openapi_paths::emit_event,
         openapi_paths::submit_request,
+        openapi_paths::preview_request,
+        openapi_paths::set_protected_load,
         openapi_paths::list_paths,
         openapi_paths::list_schemas,
         openapi_paths::list_grants,
@@ -741,6 +831,17 @@ impl Modify for BearerSecurityAddon {
         RoomResponse,
         RemovedRoomResponse,
         DeviceRoomRequest,
+        SetProtectedLoad,
+        DevicePolicy,
+        CommandPolicy,
+        safety::ActuationPlan,
+        safety::ActionGate,
+        safety::PolicyRefusal,
+        safety::ValueClamp,
+        safety::HumanOverrideLease,
+        safety::HazardClass,
+        safety::StateRevision,
+        totem_core::CriticalRule,
         DeviceNameRequest,
         DeviceResponse,
         EventFrame,
@@ -810,6 +911,7 @@ impl Modify for BearerSecurityAddon {
         EventKind,
         Event,
         PrincipalId,
+        totem_core::household::PrincipalRole,
         PrincipalKind,
         BusAction,
         EgressRule,

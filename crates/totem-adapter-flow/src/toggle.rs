@@ -96,6 +96,10 @@ pub fn device_toggle_schemas() -> Vec<Schema> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceToggleRequest {
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub dry_run: bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub expected_id: Option<uuid::Uuid>,
     /// The device to toggle.
     pub path: Path,
 }
@@ -106,6 +110,8 @@ pub struct DeviceToggleRequest {
 /// that already understand a device's answer understand this one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceToggleResponse {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub preview: Option<Value>,
     pub ok: bool,
     pub path: String,
     /// The state the toggle left the device in.
@@ -134,6 +140,7 @@ impl DeviceToggleResponse {
             code: Some(code.to_owned()),
             message: Some(message.into()),
             retry_after_secs: None,
+            preview: None,
         }
     }
 
@@ -273,6 +280,9 @@ pub(crate) async fn toggle(
     let Some((thing, device_path, accepted)) = find_device(ctx, path) else {
         return DeviceToggleResponse::refused(path, "unknown_device", "No device is at that path.");
     };
+    if parsed.expected_id.is_some_and(|id| id != thing.id) {
+        return DeviceToggleResponse::refused(path,"device_replaced","This device has been replaced.");
+    }
     let Some(method) = method(&accepted) else {
         return DeviceToggleResponse::refused(
             path,
@@ -322,8 +332,18 @@ pub(crate) async fn toggle(
         ctx.principal().clone(),
         Origin::Adapter,
     );
+    if parsed.dry_run {
+        return match ctx.preview_for_caller(request.clone()) {
+            Ok(plan) => DeviceToggleResponse {
+                ok:true, path:path.to_string(),
+                preview:Some(json!({"plan":plan,"schema":request.schema,"payload":request.payload})),
+                ..DeviceToggleResponse::default()
+            },
+            Err(_) => DeviceToggleResponse::refused(path,"not_allowed","This change could not be previewed."),
+        };
+    }
     // The toggle is the caller's: their access, their mark and their approvals decide it.
-    let answer = match ctx.request_for_caller(request).await {
+    let submitted = match ctx.submit_for_caller(request).await {
         Ok(answer) => answer,
         Err(CoreError::LoopDetected(_)) => {
             return DeviceToggleResponse::refused(path, "loop_stopped", "The hub stopped a change that would repeat itself.");
@@ -333,6 +353,7 @@ pub(crate) async fn toggle(
             return DeviceToggleResponse::refused(path, "not_sent", "The toggle could not be sent.");
         }
     };
+    let answer = submitted.outcome;
     match &answer.kind {
         EventKind::Response { .. } => {}
         EventKind::Rejection { reason, .. } => {
@@ -351,7 +372,18 @@ pub(crate) async fn toggle(
                     secs,
                 );
             }
-            return DeviceToggleResponse::refused(path, code, message);
+            let mut response = DeviceToggleResponse::refused(path, code, message);
+            if let Some(command) = submitted.refused {
+                use totem_adapter_sdk::totem_core::safety::PolicyRefusal;
+                if matches!(command.plan.admission(false), Err(PolicyRefusal::BlockedByOverride
+                    | PolicyRefusal::ProtectedLoadRequiresApproval))
+                {
+                    response.preview = Some(json!({
+                        "plan": command.plan, "schema": command.schema, "payload": command.payload
+                    }));
+                }
+            }
+            return response;
         }
         EventKind::Fact | EventKind::Request { .. } => {
             return DeviceToggleResponse::refused(path, "failed", "The device gave no answer.");

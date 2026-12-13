@@ -197,6 +197,13 @@ impl AdapterContext {
         self.bus.grants().critical_rule(principal) == Some(crate::grant::CriticalRule::AskFirst)
     }
 
+    /// Whether an ordinary command will wait for approval. A deputy's
+    /// requester is derived from the causal parent, as in live dispatch.
+    pub fn would_ask(&self, mut event: Event, for_caller: bool) -> bool {
+        event.emitter = self.principal().clone();
+        self.bus.would_ask(event, for_caller)
+    }
+
     /// Whether the state the hub holds for the Thing at `path` is the Thing's own word: its
     /// reports show every change handed to it (decision 0013).
     /// `false` for a path that names no Thing. Read-only.
@@ -346,6 +353,13 @@ impl AdapterContext {
         self.bus.emit(event)
     }
 
+    /// Only a local adapter can attest a physical action on a Thing it owns.
+    /// Ordinary emits, sessions and federated events never use this entry point.
+    pub fn report_physical_control(&self, mut event: Event) -> Result<EventId, CoreError> {
+        event.emitter = self.manifest.principal.clone();
+        self.bus.report(event, true)
+    }
+
     /// Publish one lifecycle Fact for this launch and its final value immediately
     /// before grant revocation. Both emissions go through normal bus checks.
     pub fn emit_lifecycle(
@@ -385,6 +399,24 @@ impl AdapterContext {
     pub async fn request_for_caller(&self, mut event: Event) -> Result<Event, CoreError> {
         event.emitter = self.manifest.principal.clone();
         self.bus.request_for_caller(event).await
+    }
+
+    /// Return the exact policy decision when a deputy's command is refused.
+    pub async fn submit_for_caller(&self, mut event: Event) -> Result<crate::bus::Submission, CoreError> {
+        event.emitter = self.manifest.principal.clone();
+        self.bus.submit_request(event, true, None, None).await
+    }
+
+    /// Preview a command on behalf of the verified causal caller.
+    pub fn preview_for_caller(&self, mut event: Event) -> Result<crate::safety::ActuationPlan, CoreError> {
+        event.emitter = self.manifest.principal.clone();
+        self.bus.preview_step(event, true, None)
+    }
+
+    /// Preview a composite command without charging or sending any of its steps.
+    pub fn preview_batch(&self, cause: &Event, schema: SchemaName, payload: serde_json::Value, steps: &[Event])
+        -> Result<crate::safety::BatchPlan, CoreError> {
+        self.bus.preview_batch(self.principal(), cause, schema, payload, steps)
     }
 
     /// Subscribes to events matching `filter` as an active request handler using this
@@ -520,7 +552,32 @@ pub struct PrincipalSession {
     bus: Arc<EventBus>,
 }
 
+/// Scoped invalidation, separate from telemetry: changing protection is not
+/// a physical report, a revision change or an event that can trigger a flow.
+pub struct PolicyChanges {
+    session: PrincipalSession,
+    changes: tokio::sync::broadcast::Receiver<ThingId>,
+}
+
+impl PolicyChanges {
+    /// None means a gap: discard the projection and load it again.
+    pub async fn next_visible(&mut self) -> Option<ThingId> {
+        loop {
+            let id = self.changes.recv().await.ok()?;
+            let Some(record) = self.session.thing_record(id) else { continue };
+            if self.session.verify_not_revoked().is_ok()
+                && self.session.visible(&record, &SchemaName::parse("state@1").ok()?) {
+                return Some(id);
+            }
+        }
+    }
+}
+
 impl PrincipalSession {
+    pub fn watch_policy(&self) -> PolicyChanges {
+        PolicyChanges { session: self.clone(), changes: self.bus.policy_changes.subscribe() }
+    }
+
     pub fn principal(&self) -> &PrincipalId {
         &self.token.principal
     }
@@ -579,9 +636,29 @@ impl PrincipalSession {
         self.bus.emit(event)
     }
 
-    /// Submits a correlated request event as this session's authenticated principal,
-    /// enforcing token scope (M8).
-    pub async fn request(&self, mut event: Event) -> Result<Event, CoreError> {
+    pub fn is_household_agent(&self) -> bool {
+        let role = crate::household::PrincipalRole::Agent;
+        self.household_role().ok().flatten() == Some(role)
+            && self.classification().is_ok_and(|meta| {
+                meta == (role.principal_kind(), role.subscriber_class(), Some(role.critical_rule()))
+            })
+    }
+
+    pub fn household_role(&self) -> Result<Option<crate::household::PrincipalRole>, CoreError> {
+        self.verify_active()?;
+        Ok(self.bus.grants().household_role(self.principal()))
+    }
+
+    /// Current registration, never inferred from a name or a grant.
+    pub fn classification(&self) -> Result<(PrincipalKind, SubscriberClass, Option<crate::CriticalRule>), CoreError> {
+        self.verify_active()?;
+        let grants = self.bus.grants();
+        let (kind, class) = grants.principal_meta(self.principal());
+        Ok((kind, class.ok_or_else(|| CoreError::Denied("unregistered principal".into()))?,
+            grants.critical_rule(self.principal())))
+    }
+
+    fn bind_request(&self, mut event: Event) -> Result<Event, CoreError> {
         let resolved_id = self
             .bus
             .paths()
@@ -593,9 +670,102 @@ impl PrincipalSession {
             &event.path,
             &event.schema,
         )?;
-        event.thing_id = resolved_id;
+        if event.thing_id != resolved_id {
+            return Err(CoreError::Denied("Thing identity changed before submission".into()));
+        }
         event.emitter = self.token.principal.clone();
-        self.bus.request(event).await
+        Ok(event)
+    }
+
+    /// The exact signed scope, including Thing-pinned capability tokens.
+    pub fn scope_filter(&self) -> RouteFilter {
+        RouteFilter::new(self.token.target.clone(), self.token.schema.clone())
+    }
+
+    /// Ordinary telemetry may be outside a narrow token. A secondary reading
+    /// must never reveal a protected Thing whose defining schemas are hidden.
+    fn visible(&self, record: &ThingRecord, fallback: &SchemaName) -> bool {
+        self.readable(record, fallback) && record.schemas_emitted.iter().chain(&record.schemas_accepted)
+            .all(|schema| self.bus.schema_hazard(schema) != crate::safety::HazardClass::Critical
+                || self.receives(record, schema))
+    }
+
+    fn readable(&self, record: &ThingRecord, fallback: &SchemaName) -> bool {
+        if record.schemas_emitted.is_empty() {
+            self.receives(record, fallback)
+        } else {
+            record.schemas_emitted.iter().any(|schema| self.receives(record, schema))
+        }
+    }
+
+    /// Policy for visible sensors too, even when they accept no commands.
+    pub fn thing_safety(&self, id: ThingId)
+        -> Option<(crate::safety::HazardClass, Option<crate::safety::HumanOverrideLease>)> {
+        let record = self.thing_record(id)?;
+        self.verify_active().ok()?;
+        if !self.visible(&record, &SchemaName::parse("state@1").ok()?) {
+            return None;
+        }
+        Some(self.bus.thing_safety(&record))
+    }
+
+    /// Preview only visible Things. A grant to request is not permission to
+    /// inspect a Thing's bounds, revision or human activity.
+    pub fn preview(&self, event: Event) -> Result<crate::safety::ActuationPlan, CoreError> {
+        let event = self.bind_request(event)?;
+        let record = self.thing_record(event.thing_id)
+            .ok_or_else(|| CoreError::ThingNotFound(event.thing_id.to_string()))?;
+        if !self.visible(&record, &event.schema) {
+            return Err(CoreError::Denied("this Thing is not visible".into()));
+        }
+        self.bus.preview(event)
+    }
+
+    /// Suspend the exact change for an owner. This never sends an Allow directly.
+    pub async fn request_approval(&self, event: Event, reason: String) -> Result<Event, CoreError> {
+        crate::safety::validate_reason(&reason)?;
+        self.bus.submit_request(self.bind_request(event)?, false, Some(reason), None).await.map(|result| result.outcome)
+    }
+
+    /// An undo receipt exists only once the target has confirmed the exact
+    /// absolute change. A response alone is not confirmation.
+    pub fn undo_handle(&self, request: EventId) -> Result<Option<crate::safety::UndoHandle>, CoreError> {
+        self.verify_active()?;
+        Ok(self.bus.undo_handle(&self.token, request))
+    }
+
+    /// Consume a single-use receipt. The original caller's current scope and
+    /// grants, plus the authoritative post-change revision, all have to match.
+    pub async fn undo(&self, handle: crate::safety::UndoHandle) -> Result<Event, CoreError> {
+        self.verify_active()?;
+        let point = self.bus.take_snapshot(&self.token, handle)
+            .ok_or_else(|| CoreError::Denied("undo expired, changed or not found".into()))?;
+        let command = Event::request(point.expected_post.thing_id, point.path, point.schema,
+            point.restore, 5_000, self.principal().clone(), crate::Origin::Adapter);
+        self.compare_and_request(command, point.expected_post).await
+    }
+
+    /// Compare the full identity and revision again at the dispatch boundary.
+    pub async fn compare_and_request(&self, event: Event, expected: crate::safety::StateRevision) -> Result<Event, CoreError> {
+        self.bus.submit_request(self.bind_request(event)?, false, None, Some(expected)).await.map(|result| result.outcome)
+    }
+
+    pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
+        self.submit(event).await.map(|result| result.outcome)
+    }
+
+    /// Return refusal details only within the same read scope as a preview.
+    pub async fn submit(&self, event: Event) -> Result<crate::bus::Submission, CoreError> {
+        let event = self.bind_request(event)?;
+        let id = event.thing_id;
+        let schema = event.schema.clone();
+        let mut result = self.bus.submit_request(event, false, None, None).await?;
+        if result.refused.is_some() && (self.verify_active().is_err()
+            || !self.thing_record(id).is_some_and(|record| self.visible(&record, &schema)))
+        {
+            result.refused = None;
+        }
+        Ok(result)
     }
 
     /// Subscribes to matching events as a passive observer using this principal's
@@ -628,12 +798,7 @@ impl PrincipalSession {
         let fallback_schema = SchemaName::parse("state@1").expect("static schema valid");
         let mut visible = Vec::new();
         for rec in self.bus.paths().list() {
-            let allowed = if rec.schemas_emitted.is_empty() {
-                self.receives(&rec, &fallback_schema)
-            } else {
-                rec.schemas_emitted.iter().any(|schema| self.receives(&rec, schema))
-            };
-            if allowed {
+            if self.readable(&rec, &fallback_schema) {
                 visible.push(rec);
             }
         }

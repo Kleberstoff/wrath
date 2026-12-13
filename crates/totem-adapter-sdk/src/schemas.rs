@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use totem_core::{AdapterContext, CoreError, SafetyClass, Schema, SchemaName};
 
+mod home_safety;
+pub use home_safety::install_home_safety;
+
 pub use crate::names::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};
 
 /// Trait associating a strongly typed Rust payload struct with its versioned Totem [`Schema`].
@@ -167,22 +170,7 @@ pub fn power_watts() -> SchemaName {
 /// safety class (a blind's `blind@1` is Standard, MQTT's lock takes `lock.command.request@1`).
 /// Each is the first word of a schema family; a hub gives the list to its bus with
 /// `GrantTable::set_protected_kinds`.
-pub const PROTECTED_DEVICE_KINDS: [&str; 14] = [
-    "lock",
-    "cover",
-    "blind",
-    "door",
-    "window",
-    "garage",
-    "garage_door",
-    "gate",
-    "valve",
-    "irrigation",
-    "alarm",
-    "security",
-    "security_system",
-    "printer3d",
-];
+pub use home_safety::PROTECTED_DEVICE_KINDS;
 
 /// Canonical schema name for `blind@1` (a window blind, shade or curtain).
 pub fn blind() -> SchemaName {
@@ -1338,10 +1326,10 @@ pub const IDENTIFY_REQUEST_SCHEMA: &str = "identify.request@1";
 pub const DEFAULT_IDENTIFY_DURATION_S: u16 = 10;
 
 /// Shortest allowed identify duration, in seconds.
-pub const MIN_IDENTIFY_DURATION_S: u16 = 1;
+pub use home_safety::MIN_IDENTIFY_DURATION_S;
 
 /// Longest allowed identify duration, in seconds.
-pub const MAX_IDENTIFY_DURATION_S: u16 = 60;
+pub use home_safety::MAX_IDENTIFY_DURATION_S;
 
 /// Canonical schema name for `identify.request@1` (ask a device to blink, flash or beep).
 pub fn identify_request() -> SchemaName {

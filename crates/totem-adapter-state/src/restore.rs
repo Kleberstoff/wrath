@@ -37,6 +37,10 @@ pub fn restore_state_into_bus(
     store: &StateStore,
     bus: &EventBus,
 ) -> Result<StartupRestoreReport, CoreError> {
+    crate::policy::install(bus);
+    for id in store.protected_loads()? {
+        bus.protect_load(id, true)?;
+    }
     let mut report = StartupRestoreReport::default();
     let mut restored_mounts: Vec<(PersistedThingMount, ThingId)> = Vec::new();
 
@@ -123,11 +127,12 @@ pub fn restore_state_into_bus(
             continue;
         }
         active.insert(principal.principal.clone());
-        bus.grants().register_principal(
-            principal.principal.clone(),
-            principal.kind,
-            principal.subscriber_class,
-        );
+        if principal.kind != principal.role.principal_kind()
+            || principal.subscriber_class != principal.role.subscriber_class()
+        {
+            return Err(CoreError::Denied("inconsistent household role".into()));
+        }
+        bus.grants().register_household(principal.principal.clone(), principal.role);
         report.principals_restored += 1;
     }
 
