@@ -13,7 +13,8 @@
 //!
 //! - **Discovery** by broadcast and/or each typed address; new devices mounted, a changed
 //!   address followed, a changed profile remounted; paths kept across restarts in the private
-//!   store.
+//!   store. A found record that asks first is mounted only once its own reply says what it is,
+//!   and a mounted one whose reply stops saying so forgets what the earlier reply taught.
 //! - **Polling** round-robin, `polls_per_tick` devices a tick; identical requests in one tick
 //!   (channels of one device, locks behind one bridge) sent once; a tick ends after two
 //!   timeouts and the skipped devices go first next time.
@@ -240,6 +241,12 @@ pub enum DiscoveryJob {
     Broadcast { payload: Vec<u8> },
     /// The probe to one typed address, or to the cloud.
     Probe { target: Option<Target>, wire: Wire },
+    /// The request a found record asked for, before it is added.
+    Ask {
+        asked: Found,
+        target: Option<Target>,
+        wire: Wire,
+    },
 }
 
 /// A host-owned push stream endpoint prepared by the engine.
@@ -316,6 +323,8 @@ pub struct EngineCore {
     next_discovery: u64,
     target_cursor: usize,
     probe: Option<Vec<u8>>,
+    asks: VecDeque<(Found, Option<Target>)>,
+    asked_last_tick: bool,
     warned_profiles: BTreeSet<String>,
     codec_failures: u32,
     codec_degraded_reason: Option<String>,
@@ -345,6 +354,8 @@ impl EngineCore {
             next_discovery: 1,
             target_cursor: 0,
             probe: None,
+            asks: VecDeque::new(),
+            asked_last_tick: false,
             warned_profiles: BTreeSet::new(),
             codec_failures: 0,
             codec_degraded_reason: None,
@@ -557,6 +568,18 @@ impl EngineCore {
     /// Plans the next tick: discovery when due, otherwise polling.
     pub fn plan_tick(&mut self) -> TickPlan {
         self.tick += 1;
+        // Found records are asked between polls: never two ticks running, and the tick after
+        // is a poll, so mounted devices keep being read however many records are waiting.
+        let asks = if self.asked_last_tick {
+            Vec::new()
+        } else {
+            self.take_asks()
+        };
+        self.asked_last_tick = !asks.is_empty();
+        if self.asked_last_tick {
+            self.next_discovery = self.next_discovery.max(self.tick + 2);
+            return TickPlan::Discovery(asks);
+        }
         if self.tick >= self.next_discovery {
             let jobs = self.plan_discovery();
             if !jobs.is_empty() {
@@ -639,7 +662,14 @@ impl EngineCore {
                 }
                 PluginTransport::CloudHttp { .. } => {
                     let path = self.derived.discovery.probe.clone().unwrap_or_default();
-                    if let Ok(wire) = self.http_wire(None, &HttpCall::get(path)) {
+                    let mut call = HttpCall::get(&path);
+                    if let Some((base, query)) = path.split_once('?') {
+                        call.path = base.to_string();
+                        call.query = url::form_urlencoded::parse(query.as_bytes())
+                            .into_owned()
+                            .collect();
+                    }
+                    if let Ok(wire) = self.http_wire(None, &call) {
                         jobs.push(DiscoveryJob::Probe { target: None, wire });
                     }
                 }
@@ -650,6 +680,46 @@ impl EngineCore {
         } else {
             self.tick + self.discovery_ticks()
         };
+        jobs
+    }
+
+    /// Keeps a found record until its request is made: it is not a device yet.
+    pub fn ask_later(&mut self, asked: Found, target: Option<Target>) {
+        let waiting = self.asks.iter().any(|(a, _)| a.id == asked.id);
+        if !waiting && self.asks.len() < MAX_DEVICES {
+            self.asks.push_back((asked, target));
+        }
+    }
+
+    /// The requests found records are waiting on, a tick's worth at most.
+    pub fn take_asks(&mut self) -> Vec<DiscoveryJob> {
+        let mut jobs = Vec::new();
+        while jobs.len() < self.derived.polls_per_tick {
+            let Some((asked, target)) = self.asks.pop_front() else {
+                break;
+            };
+            let Some(request) = asked.ask.clone() else {
+                continue;
+            };
+            let at = Device {
+                id: asked.id.clone(),
+                slug: String::new(),
+                profile: String::new(),
+                host: target.as_ref().map(|t| t.host.clone()),
+                name: asked.id.clone(),
+                data: Value::Null,
+            };
+            match self.to_wire(&at, request) {
+                Ok(wire) => jobs.push(DiscoveryJob::Ask {
+                    asked,
+                    target,
+                    wire,
+                }),
+                Err(message) => {
+                    tracing::warn!(plugin = %self.derived.id, device = %asked.id, %message, "cannot ask what this device is");
+                }
+            }
+        }
         jobs
     }
 
@@ -1047,6 +1117,70 @@ impl EngineCore {
                 return Vec::new();
             }
         };
+        let (asking, found): (Vec<Found>, Vec<Found>) =
+            found.into_iter().partition(|item| item.ask.is_some());
+        for asked in asking {
+            self.ask_later(asked, target.cloned());
+        }
+        self.record_all(found, target)
+    }
+
+    /// Takes the reply to the request a found record asked for.
+    pub fn apply_asked(
+        &mut self,
+        asked: &Found,
+        target: Option<&Target>,
+        result: Result<Reply, TransportError>,
+    ) -> Vec<EngineEvent> {
+        let reply = match result {
+            Ok(reply) if reply.failed_status().is_none() => reply,
+            Ok(reply) => {
+                tracing::debug!(plugin = %self.derived.id, device = %asked.id, status = ?reply.failed_status(), "a found device was not added: its own request was refused");
+                return Vec::new();
+            }
+            Err(err) => {
+                tracing::debug!(plugin = %self.derived.id, device = %asked.id, error = %err, "a found device was not added: its own request got no answer");
+                return Vec::new();
+            }
+        };
+        let ctx = self.ctx();
+        match self.codec.identify_asked(asked, reply.body(), &ctx) {
+            Ok(mut found) => {
+                self.record_codec_success();
+                // One question each: an answer cannot ask again.
+                found.retain(|item| item.ask.is_none());
+                if found.is_empty() {
+                    tracing::debug!(plugin = %self.derived.id, device = %asked.id, "a found device was left out: the plugin does not know how to run it");
+                }
+                if !found.iter().any(|item| item.id.trim() == asked.id.trim()) {
+                    self.unlearn(asked.id.trim());
+                }
+                self.record_all(found, target)
+            }
+            Err(err) => {
+                tracing::warn!(plugin = %self.derived.id, device = %asked.id, error = %err, "a found device was not added: its reply was not understood");
+                self.record_codec_failure(&err);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The device `id` was asked what it is, and its answer no longer says. What an earlier
+    /// answer taught (a gate's own command numbers) may describe a device that has since been
+    /// set up differently, so it is dropped, here and in the store: nothing is sent by it
+    /// now or after a restart. The device stays mounted and read, and learns again from the
+    /// next answer that confirms it. No answer at all is no evidence, and drops nothing.
+    fn unlearn(&mut self, id: &str) {
+        let known = self.by_id.get(id).and_then(|slug| self.devices.get_mut(slug));
+        let Some(entry) = known.filter(|entry| !entry.device.data.is_null()) else {
+            return;
+        };
+        entry.device.data = Value::Null;
+        tracing::warn!(plugin = %self.derived.id, device = %id, "{} no longer describes itself as it did when it was added; it is read but not controlled until it does", entry.device.name);
+        self.persist();
+    }
+
+    fn record_all(&mut self, found: Vec<Found>, target: Option<&Target>) -> Vec<EngineEvent> {
         // One Thing takes the name typed for its address. Several (the locks behind one
         // bridge, the channels of one relay) keep the names they give themselves, or are
         // numbered after it: "Hall", "Hall 2".
@@ -1304,10 +1438,6 @@ impl EngineCore {
         events
     }
 
-    fn normalise(&self, trait_name: &str, payload: &Value) -> Command {
-        normalise_command(&self.derived, trait_name, payload)
-    }
-
     /// Runs one request through the codec, the device and confirm-after-write.
     pub async fn command(
         &mut self,
@@ -1342,7 +1472,8 @@ impl EngineCore {
                 ),
             );
         }
-        let command = self.normalise(&trait_name, payload);
+        let mut command = normalise_command(&self.derived, &trait_name, payload);
+        command.current = self.last_trait_value(slug, &trait_name).cloned();
         let ctx = self.ctx();
         let request = match self.codec.encode_command(&device, &command, &ctx) {
             Ok(request) => {
@@ -1485,23 +1616,19 @@ impl EngineCore {
                 continue;
             };
             last_reported = Some(reported.clone());
-            if actuates {
-                match progress(&trait_name, &command.payload, &reported, previous.as_ref()) {
-                    Progress::AtTarget => return (events, Answer::State(reported)),
-                    Progress::Moving => {
-                        if let Some(entry) = self.devices.get_mut(slug) {
-                            entry.settle = Some(Settle {
-                                trait_name: trait_name.clone(),
-                                target: command.payload.clone(),
-                                reads_left: SETTLE_READS,
-                            });
-                        }
-                        return (events, Answer::State(reported));
+            match progress(&trait_name, &command.payload, &reported, previous.as_ref()) {
+                Progress::AtTarget => return (events, Answer::State(reported)),
+                Progress::Moving => {
+                    if let Some(entry) = self.devices.get_mut(slug) {
+                        entry.settle = Some(Settle {
+                            trait_name: trait_name.clone(),
+                            target: command.payload.clone(),
+                            reads_left: SETTLE_READS,
+                        });
                     }
-                    Progress::NotMoving => {}
+                    return (events, Answer::State(reported));
                 }
-            } else if matches_request(&command.payload, &reported) {
-                return (events, Answer::State(reported));
+                Progress::NotMoving => {}
             }
         }
         let answer = match last_reported {
@@ -1670,6 +1797,7 @@ pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -
         }
     }
     Command {
+        current: None,
         trait_name: trait_name.to_string(),
         payload,
     }
@@ -1680,7 +1808,8 @@ fn tolerance(key: &str) -> f64 {
         "kelvin" => 50.0,
         "mireds" => 5.0,
         "hue" => 2.0,
-        "target_celsius" | "celsius" | "target" => 2.0,
+        "target_celsius" | "heat_celsius" | "cool_celsius" => 0.11,
+        "celsius" | "target" => 2.0,
         _ => 0.02,
     }
 }
@@ -1726,6 +1855,13 @@ pub fn progress(
     let word = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
     let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
     match trait_name {
+        "thermostat"
+            if ["mode", "target_celsius", "heat_celsius", "cool_celsius"]
+                .iter()
+                .any(|key| requested.get(key).is_some() && reported.get(key).is_none()) =>
+        {
+            Progress::NotMoving
+        }
         "cover" | "blind" => {
             let target = number(requested, "position").or_else(|| {
                 match word(requested, "action").as_deref() {
@@ -1735,11 +1871,30 @@ pub fn progress(
                 }
             });
             let Some(target) = target else {
-                // A stop: whatever it reports is the answer.
-                return Progress::AtTarget;
+                return if requested["action"] == "stop"
+                    && matches!(
+                        reported["state"].as_str(),
+                        Some("stopped" | "open" | "closed")
+                    ) {
+                    Progress::AtTarget
+                } else {
+                    Progress::NotMoving
+                };
             };
             let state = word(reported, "state");
             let position = number(reported, "position");
+            // While moving, the last position can still be the previous end stop.
+            if let Some(action) = requested["action"].as_str() {
+                match (action, state.as_deref()) {
+                    ("open", Some("opening")) | ("close", Some("closing")) => {
+                        return Progress::Moving
+                    }
+                    ("open", Some("closing")) | ("close", Some("opening")) => {
+                        return Progress::NotMoving
+                    }
+                    _ => {}
+                }
+            }
             if position.is_some_and(|p| (p - target).abs() <= 0.02)
                 || (state.as_deref() == Some("open") && target >= 0.98)
                 || (state.as_deref() == Some("closed") && target <= 0.02)
@@ -1923,7 +2078,9 @@ impl PendingCauses {
                     },
                 );
             }
-            Answer::State(reported) if !matches_request(&target, reported) => {
+            Answer::State(reported)
+                if progress(trait_name, &target, reported, None) != Progress::AtTarget =>
+            {
                 self.next_seq = self.next_seq.wrapping_add(1);
                 self.by_trait.insert(
                     key,
@@ -2013,7 +2170,7 @@ impl PendingCauses {
                                 slug: s,
                                 trait_name: t,
                                 payload,
-                            } if s == slug && t == trait_name && matches_request(target, payload)
+                            } if s == slug && t == trait_name && progress(trait_name, target, payload, None) == Progress::AtTarget
                         )
                     });
                     if matched_emitted {
@@ -2022,7 +2179,7 @@ impl PendingCauses {
                     if poll_ok && core.device_misses(slug) == 0 && !core.is_deferred(slug) {
                         if core
                             .last_trait_value(slug, trait_name)
-                            .is_some_and(|v| matches_request(target, v))
+                            .is_some_and(|v| progress(trait_name, target, v, None) == Progress::AtTarget)
                         {
                             return false;
                         }
@@ -2052,7 +2209,8 @@ impl PendingCauses {
                         } = ev
                         {
                             if s == slug && t == trait_name {
-                                if matches_request(target, payload) {
+                                if progress(trait_name, target, payload, None) == Progress::AtTarget
+                                {
                                     return false;
                                 }
                                 saw_trait = true;
@@ -2350,7 +2508,8 @@ impl PluginAdapter {
         match core.plan_tick() {
             TickPlan::Idle => {}
             TickPlan::Discovery(jobs) => {
-                for job in jobs {
+                let mut jobs = VecDeque::from(jobs);
+                while let Some(job) = jobs.pop_front() {
                     match job {
                         DiscoveryJob::Broadcast { payload } => {
                             let PluginTransport::Udp { port } = self.derived.transport else {
@@ -2367,6 +2526,7 @@ impl PluginAdapter {
                                     }
                                     let events = core.apply_broadcast(result);
                                     self.apply(ctx, &events, None, pending_causes);
+                                    jobs.extend(core.take_asks());
                                 }
                             }
                         }
@@ -2377,6 +2537,31 @@ impl PluginAdapter {
                                 result = self.transport.exchange(&wire, timeout) => {
                                     outcome(result.as_ref().map(Reply::failed_status));
                                     let events = core.apply_probe(target.as_ref(), result);
+                                    self.apply(ctx, &events, None, pending_causes);
+                                    jobs.extend(core.take_asks());
+                                }
+                            }
+                        }
+                        DiscoveryJob::Ask {
+                            asked,
+                            target,
+                            wire,
+                        } => {
+                            tokio::select! {
+                                biased;
+                                Some(delivery) = requests.recv() => {
+                                    // Asked again next tick: the request comes first.
+                                    self.serve(ctx, core, health, pending_causes, delivery).await;
+                                    core.ask_later(asked, target);
+                                }
+                                result = self.transport.exchange(&wire, timeout) => {
+                                    match &result {
+                                        Ok(reply) if reply.failed_status().is_none() => outcome(Ok(None)),
+                                        // The service answered: this one is not a device here.
+                                        Ok(_) => {}
+                                        Err(err) => outcome(Err(err)),
+                                    }
+                                    let events = core.apply_asked(&asked, target.as_ref(), result);
                                     self.apply(ctx, &events, None, pending_causes);
                                 }
                             }
@@ -2566,7 +2751,7 @@ impl Adapter for PluginAdapter {
                             ensure_streams(&core, &mut active_streams);
                             Ok(())
                         }
-                        Ok(DiscoveryJob::Broadcast { .. }) => Ok(()),
+                        Ok(DiscoveryJob::Broadcast { .. } | DiscoveryJob::Ask { .. }) => Ok(()),
                         Err(err) => Err(err),
                     };
                     let _ = reply.send(result);

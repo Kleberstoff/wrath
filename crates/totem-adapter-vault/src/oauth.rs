@@ -3,16 +3,21 @@
 //! Persists full [`OAuthCredential`] bundles sealed inside [`VaultStore`] (encrypted
 //! at rest when backed by [`EncryptedFileVault`]) and serializes concurrent refreshes
 //! per `(adapter_id, secret_name)` so rotating refresh tokens are never raced.
+//!
+//! The sealed bundle is the only copy of a grant. Every broker on one store reads it there
+//! and takes its turn through the store's [`GrantGuards`], so a refresh one broker began is
+//! seen, and fenced, by a removal or a replacement made through another.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
-use parking_lot::RwLock;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use totem_core::PrincipalId;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -32,6 +37,31 @@ const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 3_155_760_000;
 /// Refresh lead time before `expires_at` when an access token is proactively refreshed.
 const DEFAULT_REFRESH_SKEW_SECS: i64 = 30;
 
+/// How a confidential OAuth client authenticates to its token endpoint (RFC 6749).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenAuthMethod {
+    #[default]
+    Body,
+    Basic,
+}
+
+/// Account credentials for a provider that issues authorization codes directly over HTTPS.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PkceBootstrap {
+    pub auth_code_url: String,
+    pub redirect_uri: String,
+    pub username: String,
+    pub password: SecretValue,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct PersistedBootstrap {
+    auth_code_url: String,
+    redirect_uri: String,
+    username: String,
+    password_b64: String,
+}
 /// Sealed OAuth 2.0 credential record held exclusively by the vault broker.
 ///
 /// The refresh token and optional client secret never leave the vault or enter
@@ -41,6 +71,8 @@ pub struct OAuthCredential {
     #[zeroize(skip)]
     pub token_url: String,
     #[zeroize(skip)]
+    pub token_auth: TokenAuthMethod,
+    pub pkce_bootstrap: Option<PkceBootstrap>,
     pub client_id: String,
     pub client_secret: Option<SecretValue>,
     pub access_token: SecretValue,
@@ -57,7 +89,11 @@ pub struct OAuthCredential {
 struct PersistedOAuthBundle {
     #[zeroize(skip)]
     token_url: String,
+    #[serde(default)]
     #[zeroize(skip)]
+    token_auth: TokenAuthMethod,
+    #[serde(default)]
+    pkce_bootstrap: Option<PersistedBootstrap>,
     client_id: String,
     client_secret_b64: Option<String>,
     access_token_b64: String,
@@ -74,6 +110,13 @@ impl PersistedOAuthBundle {
     fn from_credential(cred: &OAuthCredential) -> Self {
         Self {
             token_url: cred.token_url.clone(),
+            token_auth: cred.token_auth,
+            pkce_bootstrap: cred.pkce_bootstrap.as_ref().map(|p| PersistedBootstrap {
+                auth_code_url: p.auth_code_url.clone(),
+                redirect_uri: p.redirect_uri.clone(),
+                username: p.username.clone(),
+                password_b64: BASE64.encode(p.password.as_bytes()),
+            }),
             client_id: cred.client_id.clone(),
             client_secret_b64: cred
                 .client_secret
@@ -92,29 +135,43 @@ impl PersistedOAuthBundle {
 
     fn into_credential(self) -> Result<OAuthCredential, VaultError> {
         let client_secret = match &self.client_secret_b64 {
-            Some(b64) => Some(SecretValue::new(
-                BASE64
-                    .decode(b64)
-                    .map_err(|e| VaultError::Crypto(format!("corrupt oauth client_secret: {e}")))?,
-            )),
+            Some(b64) => {
+                Some(SecretValue::new(BASE64.decode(b64).map_err(|_| {
+                    VaultError::Crypto("corrupt oauth client_secret".into())
+                })?))
+            }
             None => None,
         };
         let access_token = SecretValue::new(
             BASE64
                 .decode(&self.access_token_b64)
-                .map_err(|e| VaultError::Crypto(format!("corrupt oauth access_token: {e}")))?,
+                .map_err(|_| VaultError::Crypto("corrupt oauth access_token".into()))?,
         );
         let refresh_token = match &self.refresh_token_b64 {
-            Some(b64) => Some(SecretValue::new(
-                BASE64
-                    .decode(b64)
-                    .map_err(|e| VaultError::Crypto(format!("corrupt oauth refresh_token: {e}")))?,
-            )),
+            Some(b64) => {
+                Some(SecretValue::new(BASE64.decode(b64).map_err(|_| {
+                    VaultError::Crypto("corrupt oauth refresh_token".into())
+                })?))
+            }
             None => None,
         };
 
         Ok(OAuthCredential {
             token_url: self.token_url.clone(),
+            token_auth: self.token_auth,
+            pkce_bootstrap: match &self.pkce_bootstrap {
+                Some(p) => Some(PkceBootstrap {
+                    auth_code_url: p.auth_code_url.clone(),
+                    redirect_uri: p.redirect_uri.clone(),
+                    username: p.username.clone(),
+                    password: SecretValue::new(
+                        BASE64
+                            .decode(&p.password_b64)
+                            .map_err(|_| VaultError::Crypto("corrupt OAuth password".into()))?,
+                    ),
+                }),
+                None => None,
+            },
             client_id: self.client_id.clone(),
             client_secret,
             access_token,
@@ -123,6 +180,31 @@ impl PersistedOAuthBundle {
             allowed_hosts: self.allowed_hosts.clone(),
             expires_at: self.expires_at,
         })
+    }
+}
+
+impl OAuthCredential {
+    /// Everything a token endpoint is offered at a refresh: where it is, who asks, and the
+    /// grant. Two credentials that agree here would be answered alike.
+    fn offered(&self) -> impl PartialEq + '_ {
+        fn bytes(secret: &Option<SecretValue>) -> Option<&[u8]> {
+            secret.as_ref().map(SecretValue::as_bytes)
+        }
+        (
+            &self.token_url,
+            self.token_auth,
+            &self.client_id,
+            bytes(&self.client_secret),
+            bytes(&self.refresh_token),
+            self.pkce_bootstrap.as_ref().map(|p| {
+                (
+                    &p.auth_code_url,
+                    &p.redirect_uri,
+                    &p.username,
+                    p.password.as_bytes(),
+                )
+            }),
+        )
     }
 }
 
@@ -156,15 +238,15 @@ impl OAuthRefresher for DisabledOAuthRefresher {
 
 /// Generic HTTP OAuth 2.0 refresh transport.
 ///
-/// Supports the two refresh shapes Totem deployments actually meet:
+/// Supports PKCE code exchange and two refresh shapes:
 ///
-/// - **JSON-brokered refresh** — when the credential names neither a client id nor a client
+/// - **JSON-brokered refresh**: when the credential names neither a client id nor a client
 ///   secret, the refresh token is POSTed as `{"refresh_token":"<rt>"}` with
 ///   `Content-Type: application/json`. A vault broker that front-ends the vendor's token
 ///   endpoint accepts this shape.
-/// - **RFC 6749 refresh grant** — otherwise the standard form-urlencoded body
+/// - **RFC 6749 refresh grant**: otherwise the standard form-urlencoded body
 ///   (`grant_type=refresh_token`, `refresh_token`, `client_id`, optional `client_secret`) is
-///   POSTed.
+///   POSTed. Basic clients send their credentials in the Authorization header instead.
 ///
 /// The token endpoint must be `https://`, or a loopback `http://127.0.0.1`, `http://[::1]` or
 /// `http://localhost` origin so local tests can use a mock server. Redirects are never followed
@@ -196,88 +278,207 @@ impl HttpOAuthRefresher {
             .expect("reqwest client for OAuth refresh should build");
         Self { client }
     }
+    fn post<'a>(
+        &self,
+        cred: &'a OAuthCredential,
+        url: &str,
+        mut form: Vec<(&str, &'a str)>,
+    ) -> Result<reqwest::RequestBuilder, VaultError> {
+        let mut request = self.client.post(url);
+        let secret = cred
+            .client_secret
+            .as_ref()
+            .map(SecretValue::as_str)
+            .transpose()?;
+        match cred.token_auth {
+            TokenAuthMethod::Body => {
+                if !cred.client_id.is_empty() {
+                    form.push(("client_id", &cred.client_id));
+                }
+                if let Some(secret) = secret {
+                    form.push(("client_secret", secret));
+                }
+            }
+            TokenAuthMethod::Basic => {
+                if cred.client_id.is_empty() {
+                    return Err(refresh_failed("Basic authentication needs a client id"));
+                }
+                // RFC 6749 section 2.3.1: encode each component before joining with ':'.
+                let encode = |s: &str| {
+                    Zeroizing::new(
+                        url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>(),
+                    )
+                };
+                let id = encode(&cred.client_id);
+                let password = encode(secret.unwrap_or_default());
+                request = request.basic_auth(id.as_str(), Some(password.as_str()));
+            }
+        }
+        Ok(request.form(&form))
+    }
+
+    async fn bootstrap(&self, cred: &OAuthCredential) -> Result<reqwest::Response, VaultError> {
+        let pkce = cred
+            .pkce_bootstrap
+            .as_ref()
+            .ok_or_else(|| refresh_failed("no refresh token is sealed"))?;
+        if !is_allowed_token_url(&pkce.auth_code_url) || !is_allowed_token_url(&pkce.redirect_uri) {
+            return Err(refresh_failed(
+                "auth_code_url and redirect_uri must use https or loopback",
+            ));
+        }
+        // RFC 7636 sections 4.1 and 4.2. Each exchange gets independent 256-bit values.
+        let verifier = random_value()?;
+        let state = random_value()?;
+        let nonce = random_value()?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut form = vec![
+            ("response_type", "code"),
+            ("username", pkce.username.as_str()),
+            ("password", pkce.password.as_str()?),
+            ("redirect_uri", pkce.redirect_uri.as_str()),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", &challenge),
+            ("state", state.as_str()),
+            ("nonce", nonce.as_str()),
+        ];
+        if cred.token_auth == TokenAuthMethod::Basic {
+            form.push(("client_id", &cred.client_id));
+        }
+        let response = send(self.post(cred, &pkce.auth_code_url, form)?).await?;
+        if !response.status().is_success() {
+            return Err(refresh_failed("authorization code request was refused"));
+        }
+        let reply: CodeResponse = response
+            .json()
+            .await
+            .map_err(|_| refresh_failed("invalid authorization code response"))?;
+        if reply.code.trim().is_empty() || reply.state.as_ref().is_some_and(|s| s != state.as_str())
+        {
+            return Err(refresh_failed(
+                "missing authorization code or mismatched state",
+            ));
+        }
+        send(self.post(
+            cred,
+            &cred.token_url,
+            vec![
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", &pkce.redirect_uri),
+                ("code", &reply.code),
+                ("code_verifier", &verifier),
+            ],
+        )?)
+        .await
+    }
+}
+
+fn random_value() -> Result<Zeroizing<String>, VaultError> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng
+        .try_fill_bytes(bytes.as_mut())
+        .map_err(|_| refresh_failed("randomness unavailable"))?;
+    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
+}
+
+async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, VaultError> {
+    request
+        .send()
+        .await
+        .map_err(|_| refresh_failed("OAuth endpoint request failed"))
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct CodeResponse {
+    code: String,
+    state: Option<String>,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct GrantError {
+    error: String,
 }
 
 #[async_trait]
 impl OAuthRefresher for HttpOAuthRefresher {
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
-        let token_url = credential.token_url.trim();
-        if !is_allowed_token_url(token_url) {
+    async fn refresh(&self, cred: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
+        if !is_allowed_token_url(&cred.token_url) {
             return Err(refresh_failed(
-                "token_url must use https://, or loopback http:// for a local endpoint",
+                "token_url must use https:// or loopback http://",
             ));
         }
-
-        let refresh_token = credential
-            .refresh_token
-            .as_ref()
-            .ok_or_else(|| refresh_failed("no refresh token is sealed"))?
-            .as_str()
-            .map_err(|err| refresh_failed(&err.to_string()))?
-            .to_string();
-
-        let request = if credential.client_id.is_empty() && credential.client_secret.is_none() {
-            self.client
-                .post(token_url)
-                .json(&serde_json::json!({ "refresh_token": refresh_token }))
-        } else {
-            let mut form: Vec<(&str, &str)> = vec![
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token.as_str()),
-                ("client_id", credential.client_id.as_str()),
-            ];
-            if let Some(secret) = credential.client_secret.as_ref() {
-                form.push((
-                    "client_secret",
-                    secret
-                        .as_str()
-                        .map_err(|err| refresh_failed(&err.to_string()))?,
-                ));
+        let mut keep_refresh = None;
+        let response = if let Some(token) = cred.refresh_token.as_ref().filter(|t| !t.is_empty()) {
+            let token = token.as_str()?;
+            let request = if cred.client_id.is_empty()
+                && cred.client_secret.is_none()
+                && cred.token_auth == TokenAuthMethod::Body
+                && cred.pkce_bootstrap.is_none()
+            {
+                // Preserve the existing clientless JSON broker protocol.
+                self.client
+                    .post(&cred.token_url)
+                    .json(&HashMap::from([("refresh_token", token)]))
+            } else {
+                self.post(
+                    cred,
+                    &cred.token_url,
+                    vec![("grant_type", "refresh_token"), ("refresh_token", token)],
+                )?
+            };
+            let response = send(request).await?;
+            if matches!(response.status().as_u16(), 400 | 401) && cred.pkce_bootstrap.is_some() {
+                // Only a rejected grant warrants sending the account password again.
+                if !response
+                    .json::<GrantError>()
+                    .await
+                    .is_ok_and(|e| e.error == "invalid_grant")
+                {
+                    return Err(refresh_failed("token endpoint refused refresh"));
+                }
+                self.bootstrap(cred).await?
+            } else {
+                if cred.pkce_bootstrap.is_some() {
+                    keep_refresh = cred.refresh_token.clone();
+                }
+                response
             }
-            self.client.post(token_url).form(&form)
+        } else {
+            self.bootstrap(cred).await?
         };
-
-        let response = request
-            .send()
-            .await
-            .map_err(|err| refresh_failed(&format!("token endpoint request failed: {err}")))?;
-
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
+        if !response.status().is_success() {
             return Err(refresh_failed(&format!(
-                "token endpoint answered HTTP {status}"
+                "token endpoint answered HTTP {}",
+                response.status().as_u16()
             )));
         }
-
-        let payload: TokenEndpointResponse = response.json().await.map_err(|err| {
-            refresh_failed(&format!("token response was not the expected JSON: {err}"))
-        })?;
-
+        let payload: TokenEndpointResponse = response
+            .json()
+            .await
+            .map_err(|_| refresh_failed("invalid token response"))?;
         if payload.access_token.trim().is_empty() {
             return Err(refresh_failed(
                 "token response carried an empty access_token",
             ));
         }
-
         let ttl = payload
             .expires_in
             .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS)
             .min(MAX_ACCESS_TOKEN_TTL_SECS);
-        let expires_at = Utc::now().checked_add_signed(Duration::seconds(ttl as i64));
-
         Ok(RefreshedToken {
-            access_token: SecretValue::from_utf8(payload.access_token),
+            access_token: SecretValue::from_utf8(&payload.access_token),
             refresh_token: payload
                 .refresh_token
+                .as_ref()
                 .filter(|token| !token.is_empty())
-                .map(SecretValue::from_utf8),
-            expires_at,
+                .map(SecretValue::from_utf8)
+                .or(keep_refresh),
+            expires_at: Utc::now().checked_add_signed(Duration::seconds(ttl as i64)),
         })
     }
 }
-
 /// Token endpoint success payload; unrelated fields are ignored.
-#[derive(Deserialize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct TokenEndpointResponse {
     access_token: String,
     #[serde(default)]
@@ -296,26 +497,41 @@ fn refresh_failed(reason: &str) -> VaultError {
 
 /// Accepts `https://` anywhere and plain `http://` only on a loopback origin.
 fn is_allowed_token_url(token_url: &str) -> bool {
-    let lower = token_url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return true;
+    let Ok(url) = url::Url::parse(token_url) else {
+        return false;
+    };
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))))
+}
+
+/// What every [`OAuthBroker`] on one [`VaultStore`] shares. Each plugin runs its own broker
+/// and the host seals, edits and removes a sign-in through another, so the order they act in
+/// is kept with the store they all hold, not inside any one of them.
+#[derive(Default)]
+pub(crate) struct GrantGuards {
+    // LOCK-JUSTIFICATION: `VaultBackend` is a synchronous trait locking one record a call; a grant is two records read and written as one.
+    records: parking_lot::Mutex<()>,
+    // LOCK-JUSTIFICATION: brokers meet only at the synchronous `VaultStore`; this map hands each the same turn for a grant's refresh.
+    refreshing: parking_lot::Mutex<HashMap<SecretKey, Arc<Mutex<()>>>>,
+}
+
+impl GrantGuards {
+    /// The turn every broker waits on to refresh `key`. It outlives a removal, so a refresh
+    /// still in flight keeps the next sign-in under that name from offering beside it.
+    fn refresh_turn(&self, key: &SecretKey) -> Arc<Mutex<()>> {
+        Arc::clone(self.refreshing.lock().entry(key.clone()).or_default())
     }
-    ["http://127.0.0.1", "http://[::1]", "http://localhost"]
-        .iter()
-        .any(|base| {
-            lower
-                .strip_prefix(base)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '?', '#']))
-        })
 }
 
 /// Manages OAuth 2.0 credentials, persisting sealed bundles inside [`VaultStore`]
-/// and serializing refreshes per `(adapter_id, secret_name)`.
+/// and serializing refreshes per `(adapter_id, secret_name)` across every broker on it.
 pub struct OAuthBroker {
     store: Arc<VaultStore>,
     refresher: Arc<dyn OAuthRefresher>,
-    credentials: RwLock<HashMap<SecretKey, OAuthCredential>>,
-    refresh_locks: RwLock<HashMap<SecretKey, Arc<Mutex<()>>>>,
     refresh_skew: Duration,
 }
 
@@ -325,8 +541,6 @@ impl OAuthBroker {
         Self {
             store,
             refresher,
-            credentials: RwLock::new(HashMap::new()),
-            refresh_locks: RwLock::new(HashMap::new()),
             refresh_skew: Duration::seconds(DEFAULT_REFRESH_SKEW_SECS),
         }
     }
@@ -340,32 +554,43 @@ impl OAuthBroker {
         format!("{INTERNAL_OAUTH_BUNDLE_PREFIX}{secret_name}")
     }
 
-    fn persist_bundle(
+    /// Writes both records of a grant: the access token an adapter may name, and the bundle.
+    /// The caller holds the store's record guard.
+    fn seal(
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
         credential: &OAuthCredential,
     ) -> Result<(), VaultError> {
+        let kind = SecretKind::OAuthToken {
+            token_url: credential.token_url.clone(),
+            scopes: credential.scopes.clone(),
+        };
+        self.store.put(SecretEntry::new(
+            adapter_id.clone(),
+            secret_name,
+            credential.allowed_hosts.clone(),
+            kind.clone(),
+            credential.access_token.clone(),
+            credential.expires_at,
+        ))?;
         let bundle = PersistedOAuthBundle::from_credential(credential);
-        let serialized = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| {
-            VaultError::Crypto(format!("failed serializing oauth bundle: {e}"))
-        })?);
-
-        let bundle_entry = SecretEntry::new(
+        let serialized =
+            Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| {
+                VaultError::Crypto(format!("failed serializing oauth bundle: {e}"))
+            })?);
+        self.store.put(SecretEntry::new(
             adapter_id.clone(),
             Self::bundle_secret_name(secret_name),
             credential.allowed_hosts.clone(),
-            SecretKind::OAuthToken {
-                token_url: credential.token_url.clone(),
-                scopes: credential.scopes.clone(),
-            },
+            kind,
             SecretValue::new(serialized.as_slice().to_vec()),
             credential.expires_at,
-        );
-        self.store.put(bundle_entry)
+        ))
     }
 
-    fn load_persisted_bundle(
+    /// The grant sealed under `(adapter_id, secret_name)` as it stands, rotations included.
+    pub fn load_persisted_bundle(
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
@@ -377,7 +602,7 @@ impl OAuthBroker {
             return Ok(None);
         };
         let bundle: PersistedOAuthBundle = serde_json::from_slice(entry.value.as_bytes())
-            .map_err(|e| VaultError::Crypto(format!("corrupt persisted oauth bundle: {e}")))?;
+            .map_err(|_| VaultError::Crypto("corrupt persisted oauth bundle".into()))?;
         Ok(Some(bundle.into_credential()?))
     }
 
@@ -389,24 +614,8 @@ impl OAuthBroker {
         secret_name: impl Into<String>,
         credential: OAuthCredential,
     ) -> Result<(), VaultError> {
-        let secret_name = secret_name.into();
-        let key = SecretKey::new(adapter_id.clone(), secret_name.clone());
-
-        let entry = SecretEntry::new(
-            adapter_id.clone(),
-            secret_name.clone(),
-            credential.allowed_hosts.clone(),
-            SecretKind::OAuthToken {
-                token_url: credential.token_url.clone(),
-                scopes: credential.scopes.clone(),
-            },
-            credential.access_token.clone(),
-            credential.expires_at,
-        );
-        self.store.put(entry)?;
-        self.persist_bundle(&adapter_id, &secret_name, &credential)?;
-        self.credentials.write().insert(key, credential);
-        Ok(())
+        let _records = self.store.grants.records.lock();
+        self.seal(&adapter_id, &secret_name.into(), &credential)
     }
 
     /// Stores an OAuth credential under `(adapter_id, secret_name)`.
@@ -422,107 +631,519 @@ impl OAuthBroker {
         self.register(adapter_id, secret_name, credential)
     }
 
+    /// For host-side credential edits only. Hands `edit` the sealed grant as it stands and
+    /// seals what it returns, as one step: a refresh that finishes meanwhile lands wholly
+    /// before it or is checked against its result, so an edit never puts back a grant the
+    /// provider has just replaced. `edit` must not call the broker. What it refuses is
+    /// handed back inside `Ok`, and nothing is written.
+    pub fn edit<E>(
+        &self,
+        adapter_id: &PrincipalId,
+        secret_name: &str,
+        edit: impl FnOnce(Option<OAuthCredential>) -> Result<OAuthCredential, E>,
+    ) -> Result<Result<(), E>, VaultError> {
+        let _records = self.store.grants.records.lock();
+        let sealed = self.load_persisted_bundle(adapter_id, secret_name)?;
+        match edit(sealed) {
+            Ok(credential) => self.seal(adapter_id, secret_name, &credential).map(Ok),
+            Err(refused) => Ok(Err(refused)),
+        }
+    }
+
     /// Removes an OAuth credential and deletes both its access token and sealed refresh bundle.
+    ///
+    /// A refresh of it still in flight, on this broker or another, finds it gone when the
+    /// provider answers and seals nothing.
     pub fn revoke(&self, adapter_id: &PrincipalId, secret_name: &str) -> Result<bool, VaultError> {
-        let key = SecretKey::new(adapter_id.clone(), secret_name);
-        let removed_cred = self.credentials.write().remove(&key).is_some();
-        self.refresh_locks.write().remove(&key);
+        let _records = self.store.grants.records.lock();
         let removed_bundle = self
             .store
             .delete(adapter_id, &Self::bundle_secret_name(secret_name))?;
         let removed_store = self.store.delete(adapter_id, secret_name)?;
-        Ok(removed_cred || removed_bundle || removed_store)
+        Ok(removed_bundle || removed_store)
     }
 
     /// Returns a fresh access token entry for `(adapter_id, secret_name)` if registered as OAuth.
     ///
-    /// Automatically reloads persisted sealed OAuth bundles from [`VaultStore`] after restarts
-    /// and serializes concurrent refreshes under a per-secret async mutex.
+    /// The sealed bundle is read on every call, so a grant sealed, replaced or removed through
+    /// another broker (or by `totemd vault seal-oauth`) is the one this broker acts on.
+    /// Concurrent refreshes take turns per secret.
+    ///
+    /// A refresh runs on its own task. A provider that rotates the grant has retired the old
+    /// one by the time it answers, so a caller that stops waiting (a poll dropped to serve a
+    /// request) must not take the new grant with it: the refresh still finishes and is sealed.
     pub async fn resolve_if_oauth(
-        &self,
+        self: &Arc<Self>,
         adapter_id: &PrincipalId,
         secret_name: &str,
     ) -> Result<Option<SecretEntry>, VaultError> {
-        let key = SecretKey::new(adapter_id.clone(), secret_name);
-
-        let needs_refresh = {
-            let cached = self.credentials.read().get(&key).cloned();
-            if let Some(cred) = cached {
-                self.is_expiring(&cred)
-            } else if let Some(loaded) = self.load_persisted_bundle(adapter_id, secret_name)? {
-                let expiring = self.is_expiring(&loaded);
-                self.credentials.write().insert(key.clone(), loaded);
-                expiring
-            } else {
-                return Ok(None);
-            }
+        let Some(sealed) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+            return Ok(None);
         };
 
-        if needs_refresh {
-            let lock = self.lock_for(&key);
-            let _guard = lock.lock().await;
-
-            // Double-check after acquiring the per-secret refresh lock.
-            let snapshot = {
-                let guard = self.credentials.read();
-                match guard.get(&key) {
-                    Some(cred) if self.is_expiring(cred) => Some(cred.clone()),
-                    Some(_) => None,
-                    None => return Ok(None),
-                }
-            };
-
-            if let Some(mut cred) = snapshot {
-                if cred.refresh_token.is_none() {
-                    return Err(VaultError::OAuthRefreshFailed {
-                        secret_name: secret_name.to_string(),
-                        reason: "access token expired and no refresh token is sealed".to_string(),
-                    });
-                }
-
-                let refreshed = self.refresher.refresh(&cred).await.map_err(|e| {
-                    VaultError::OAuthRefreshFailed {
-                        secret_name: secret_name.to_string(),
-                        reason: e.to_string(),
-                    }
-                })?;
-
-                cred.access_token = refreshed.access_token;
-                if let Some(rotated_refresh) = refreshed.refresh_token {
-                    cred.refresh_token = Some(rotated_refresh);
-                }
-                cred.expires_at = refreshed.expires_at;
-
-                let entry = SecretEntry::new(
-                    adapter_id.clone(),
-                    secret_name,
-                    cred.allowed_hosts.clone(),
-                    SecretKind::OAuthToken {
-                        token_url: cred.token_url.clone(),
-                        scopes: cred.scopes.clone(),
-                    },
-                    cred.access_token.clone(),
-                    cred.expires_at,
-                );
-                self.store.put(entry)?;
-                self.persist_bundle(adapter_id, secret_name, &cred)?;
-                self.credentials.write().insert(key.clone(), cred);
+        if self.is_expiring(&sealed) {
+            let broker = Arc::clone(self);
+            let (adapter, name) = (adapter_id.clone(), secret_name.to_string());
+            let registered = tokio::spawn(async move { broker.refresh(&adapter, &name).await })
+                .await
+                .map_err(|_| VaultError::OAuthRefreshFailed {
+                    secret_name: secret_name.to_string(),
+                    reason: "the refresh stopped before it finished".to_string(),
+                })??;
+            if !registered {
+                return Ok(None);
             }
         }
 
         self.store.get(adapter_id, secret_name)
     }
 
-    fn is_expiring(&self, cred: &OAuthCredential) -> bool {
-        cred.expires_at
-            .is_some_and(|exp| Utc::now() + self.refresh_skew >= exp)
+    /// One refresh of `(adapter_id, secret_name)` in its turn, sealed before it returns.
+    /// `false` when the credential was removed before or while the provider answered.
+    ///
+    /// The provider's answer belongs to the grant that was offered. It is sealed only while
+    /// that grant is still the one sealed: after a removal it is dropped, and after a
+    /// replacement it is refused, so a late answer neither restores a sign-in that was taken
+    /// away nor writes over the one that took its place.
+    async fn refresh(
+        &self,
+        adapter_id: &PrincipalId,
+        secret_name: &str,
+    ) -> Result<bool, VaultError> {
+        let failed = |reason: String| VaultError::OAuthRefreshFailed {
+            secret_name: secret_name.to_string(),
+            reason,
+        };
+        let turn = self
+            .store
+            .grants
+            .refresh_turn(&SecretKey::new(adapter_id.clone(), secret_name));
+        let _turn = turn.lock().await;
+
+        // Read again in turn: whoever went first may have refreshed, replaced or removed it.
+        let Some(offered) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+            return Ok(false);
+        };
+        if !self.is_expiring(&offered) {
+            return Ok(true);
+        }
+        if offered.refresh_token.is_none() && offered.pkce_bootstrap.is_none() {
+            return Err(failed(
+                "access token expired and no refresh token is sealed".to_string(),
+            ));
+        }
+
+        let refreshed = self
+            .refresher
+            .refresh(&offered)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+
+        let _records = self.store.grants.records.lock();
+        let Some(mut sealed) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+            return Ok(false);
+        };
+        if sealed.offered() != offered.offered() {
+            return Err(failed(
+                "the sign-in was replaced while it was being refreshed".to_string(),
+            ));
+        }
+        sealed.access_token = refreshed.access_token;
+        if refreshed.refresh_token.is_some() || sealed.pkce_bootstrap.is_some() {
+            sealed.refresh_token = refreshed.refresh_token;
+        }
+        sealed.expires_at = refreshed.expires_at;
+        self.seal(adapter_id, secret_name, &sealed)?;
+        Ok(true)
     }
 
-    fn lock_for(&self, key: &SecretKey) -> Arc<Mutex<()>> {
-        let mut locks = self.refresh_locks.write();
-        locks
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+    fn is_expiring(&self, cred: &OAuthCredential) -> bool {
+        cred.access_token.is_empty()
+            || cred
+                .expires_at
+                .is_some_and(|exp| Utc::now() + self.refresh_skew >= exp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::{Form, Json, Router};
+    use serde_json::json;
+
+    type Fields = Form<HashMap<String, String>>;
+
+    async fn serve(router: Router) -> OAuthCredential {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        OAuthCredential {
+            token_url: format!("{origin}/token"),
+            client_id: "key".into(),
+            client_secret: None,
+            token_auth: TokenAuthMethod::Body,
+            pkce_bootstrap: None,
+            access_token: SecretValue::new(Vec::new()),
+            refresh_token: Some(SecretValue::from_utf8("initial")),
+            allowed_hosts: vec!["api.example.test".into()],
+            scopes: vec![],
+            expires_at: None,
+        }
+    }
+
+    fn basic(cred: &mut OAuthCredential) {
+        cred.token_auth = TokenAuthMethod::Basic;
+        cred.client_secret = Some(SecretValue::from_utf8("private:+"));
+    }
+
+    fn check_basic(headers: HeaderMap, form: &HashMap<String, String>) {
+        assert_eq!(
+            headers["authorization"],
+            format!("Basic {}", BASE64.encode("key:private%3A%2B"))
+        );
+        assert!(!form.contains_key("client_secret"));
+    }
+
+    #[tokio::test]
+    async fn legacy_bundle_and_body_and_basic_grants() {
+        let mut cred = serve(Router::new().route(
+            "/token",
+            post(|headers: HeaderMap, Form(form): Fields| async move {
+                assert_eq!(form["grant_type"], "refresh_token");
+                assert_eq!(form["refresh_token"], "initial");
+                if headers.contains_key("authorization") {
+                    check_basic(headers, &form);
+                    assert_eq!(form.len(), 2);
+                } else {
+                    assert_eq!(form["client_id"], "key");
+                    assert_eq!(form.len(), 3);
+                }
+                Json(json!({"access_token":"fresh"}))
+            }),
+        ))
+        .await;
+        let mut legacy =
+            serde_json::to_value(PersistedOAuthBundle::from_credential(&cred)).unwrap();
+        legacy.as_object_mut().unwrap().remove("token_auth");
+        legacy.as_object_mut().unwrap().remove("pkce_bootstrap");
+        let old: PersistedOAuthBundle = serde_json::from_value(legacy).unwrap();
+        let refresher = HttpOAuthRefresher::new();
+        refresher
+            .refresh(&old.into_credential().unwrap())
+            .await
+            .unwrap();
+        basic(&mut cred);
+        refresher.refresh(&cred).await.unwrap();
+    }
+
+    fn bootstrap(cred: &mut OAuthCredential) {
+        basic(cred);
+        cred.refresh_token = None;
+        cred.pkce_bootstrap = Some(PkceBootstrap {
+            auth_code_url: cred.token_url.replace("/token", "/auth-code"),
+            redirect_uri: "https://example.test/role".into(),
+            username: "account".into(),
+            password: SecretValue::from_utf8("private-password"),
+        });
+    }
+
+    #[tokio::test]
+    async fn pkce_bootstrap_seals_rotated_grant_and_recovers_from_invalid_grant() {
+        let router = Router::new().route("/auth-code", post(|headers: HeaderMap, Form(form): Fields| async move {
+            check_basic(headers, &form);
+            assert_eq!(form["username"], "account");
+            assert_eq!(form["password"], "private-password");
+            assert_eq!(form["code_challenge_method"], "S256");
+            assert_ne!(form["nonce"], form["state"]);
+            for key in ["state", "nonce", "code_challenge"] {
+                assert_eq!(URL_SAFE_NO_PAD.decode(&form[key]).unwrap().len(), 32);
+            }
+            // Echo the challenge as the code to verify the binding on the second request.
+            Json(json!({"code":form["code_challenge"],"state":form["state"]}))
+        })).route("/token", post(|headers: HeaderMap, Form(form): Fields| async move {
+            check_basic(headers, &form);
+            assert!(!form.contains_key("client_id"));
+            let body = match form["grant_type"].as_str() {
+                "authorization_code" => {
+                    assert_eq!(form["redirect_uri"], "https://example.test/role");
+                    assert_eq!(form["code"], URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())));
+                    json!({"access_token":"first","refresh_token":"rotated","expires_in":1})
+                }
+                "refresh_token" if form["refresh_token"] == "rotated" => json!({"access_token":"second","refresh_token":"expired","expires_in":1}),
+                "refresh_token" if form["refresh_token"] == "expired" => return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant"}))),
+                _ => panic!("unexpected grant"),
+            };
+            (StatusCode::OK, Json(body))
+        }));
+        let mut cred = serve(router).await;
+        bootstrap(&mut cred);
+        let store = Arc::new(VaultStore::in_memory());
+        let principal = PrincipalId::new("/adapters/test").unwrap();
+        OAuthBroker::disabled(store.clone())
+            .store_credential(principal.clone(), "access", cred)
+            .unwrap();
+        for want in ["first", "second", "first"] {
+            let broker = Arc::new(OAuthBroker::new(
+                store.clone(),
+                Arc::new(HttpOAuthRefresher::new()),
+            ));
+            let entry = broker
+                .resolve_if_oauth(&principal, "access")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.value.as_str().unwrap(), want);
+        }
+    }
+
+    /// Retires each grant the moment it is offered: the nth offer must be the grant numbered
+    /// n, and is answered with the next. The first answer is kept back until released.
+    #[derive(Default)]
+    struct SlowRotation {
+        offered: std::sync::atomic::AtomicUsize,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl OAuthRefresher for SlowRotation {
+        async fn refresh(&self, cred: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
+            let n = self
+                .offered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let offered = cred.refresh_token.as_ref().unwrap().as_str()?;
+            let Some(family) = offered.strip_suffix(&format!("-{n}")) else {
+                return Err(refresh_failed("invalid_grant"));
+            };
+            if n == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok(RefreshedToken {
+                access_token: SecretValue::from_utf8(format!("access-{}", n + 1)),
+                refresh_token: Some(SecretValue::from_utf8(format!("{family}-{}", n + 1))),
+                expires_at: Utc::now().checked_add_signed(Duration::hours(1)),
+            })
+        }
+    }
+
+    type Held = (
+        Arc<VaultStore>,
+        PrincipalId,
+        Arc<SlowRotation>,
+        Arc<OAuthBroker>,
+    );
+
+    /// `grant-0` sealed under `access`, on a broker whose first refresh is kept back.
+    async fn slow_rotation() -> Held {
+        let mut cred = serve(Router::new()).await;
+        cred.refresh_token = Some(SecretValue::from_utf8("grant-0"));
+        let store = Arc::new(VaultStore::in_memory());
+        let principal = PrincipalId::new("/adapters/test").unwrap();
+        let rotation = Arc::new(SlowRotation::default());
+        let broker = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
+        broker
+            .store_credential(principal.clone(), "access", cred)
+            .unwrap();
+        (store, principal, rotation, broker)
+    }
+
+    /// A caller of `broker` whose refresh the provider has taken and not yet answered.
+    async fn held_refresh(
+        (_, principal, rotation, broker): &Held,
+    ) -> tokio::task::JoinHandle<Result<Option<SecretEntry>, VaultError>> {
+        let (broker, principal) = (broker.clone(), principal.clone());
+        let caller =
+            tokio::spawn(async move { broker.resolve_if_oauth(&principal, "access").await });
+        rotation.started.notified().await;
+        caller
+    }
+
+    fn sealed(store: &Arc<VaultStore>, principal: &PrincipalId) -> Option<OAuthCredential> {
+        OAuthBroker::disabled(store.clone())
+            .load_persisted_bundle(principal, "access")
+            .unwrap()
+    }
+
+    fn offers(rotation: &SlowRotation) -> usize {
+        rotation.offered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_rotated_grant_is_sealed_although_its_caller_stopped_waiting() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, broker) = &held;
+
+        // The provider has retired grant-0 and not yet answered when the caller is dropped.
+        tokio::select! {
+            biased;
+            _ = broker.resolve_if_oauth(principal, "access") => panic!("answered while held"),
+            () = rotation.started.notified() => {}
+        }
+        // The next caller waits for that same refresh instead of offering grant-0 again, on
+        // a broker of its own as much as on the same one.
+        let next = tokio::spawn({
+            let other = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
+            let principal = principal.clone();
+            async move { other.resolve_if_oauth(&principal, "access").await }
+        });
+        rotation.release.notify_one();
+        let entry = next.await.unwrap().unwrap().unwrap();
+        assert_eq!(entry.value.as_str().unwrap(), "access-1");
+        assert_eq!(offers(rotation), 1);
+
+        // Sealed, so a restart continues from the rotated grant.
+        let sealed = sealed(store, principal).unwrap();
+        assert_eq!(
+            sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+            "grant-1"
+        );
+        assert_eq!(sealed.access_token.as_str().unwrap(), "access-1");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_answered_after_its_sign_in_was_removed_seals_nothing() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, broker) = &held;
+        let caller = held_refresh(&held).await;
+
+        // The host removes a plugin's sign-in through a broker of its own.
+        assert!(OAuthBroker::disabled(store.clone())
+            .revoke(principal, "access")
+            .unwrap());
+        rotation.release.notify_one();
+        assert!(
+            caller.await.unwrap().unwrap().is_none(),
+            "the late answer handed out a token for a sign-in that was removed"
+        );
+
+        for name in ["access", "__oauth_bundle:access"] {
+            assert!(
+                store.get(principal, name).unwrap().is_none(),
+                "the late answer put {name} back in the vault"
+            );
+        }
+        // The broker that refreshed kept no copy to hand out or seal later either.
+        assert!(broker
+            .resolve_if_oauth(principal, "access")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(offers(rotation), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_answered_after_its_sign_in_was_replaced_leaves_the_replacement() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, _) = &held;
+        let caller = held_refresh(&held).await;
+
+        // The host seals another account in its place, through a broker of its own.
+        OAuthBroker::disabled(store.clone())
+            .edit(principal, "access", |sealed| {
+                let mut other = sealed.expect("the first sign-in is sealed");
+                assert_eq!(
+                    other.refresh_token.as_ref().unwrap().as_str().unwrap(),
+                    "grant-0"
+                );
+                other.client_id = "other-key".into();
+                other.refresh_token = Some(SecretValue::from_utf8("other-1"));
+                Ok::<_, VaultError>(other)
+            })
+            .unwrap()
+            .unwrap();
+        // The plugin starts again on a new broker. It waits its turn rather than offering
+        // beside the answer still owed, and then refreshes the replacement, not the old grant.
+        let restarted = tokio::spawn({
+            let next = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
+            let principal = principal.clone();
+            async move { next.resolve_if_oauth(&principal, "access").await }
+        });
+        rotation.release.notify_one();
+
+        let late = caller
+            .await
+            .unwrap()
+            .expect_err("the late answer is refused");
+        assert!(late.to_string().contains("replaced"), "{late}");
+        let entry = restarted.await.unwrap().unwrap().unwrap();
+        assert_eq!(entry.value.as_str().unwrap(), "access-2");
+        let sealed = sealed(store, principal).unwrap();
+        assert_eq!(sealed.client_id, "other-key");
+        assert_eq!(
+            sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+            "other-2",
+            "the first sign-in's rotated grant was written over the replacement"
+        );
+        assert_eq!(offers(rotation), 2);
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_grant_keeps_the_rotation_answered_after_it() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, _) = &held;
+        let caller = held_refresh(&held).await;
+
+        // The same sign-in, bound to another address: the form left the grant as it was,
+        // and the provider has already retired that grant.
+        OAuthBroker::disabled(store.clone())
+            .edit(principal, "access", |sealed| {
+                let mut same = sealed.expect("the sign-in is sealed");
+                same.allowed_hosts = vec!["api.other.test".into()];
+                Ok::<_, VaultError>(same)
+            })
+            .unwrap()
+            .unwrap();
+        rotation.release.notify_one();
+
+        let entry = caller.await.unwrap().unwrap().unwrap();
+        assert_eq!(entry.value.as_str().unwrap(), "access-1");
+        assert_eq!(entry.metadata.allowed_hosts, ["api.other.test"]);
+        let sealed = sealed(store, principal).unwrap();
+        assert_eq!(sealed.allowed_hosts, ["api.other.test"]);
+        assert_eq!(
+            sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+            "grant-1",
+            "the edit put back a grant the provider had retired"
+        );
+        assert_eq!(offers(rotation), 1);
+    }
+
+    #[tokio::test]
+    async fn endpoints_and_errors_are_fail_closed() {
+        let mut cred = serve(
+            Router::new()
+                .route(
+                    "/auth-code",
+                    post(|| async { Json(json!({"code":"private-code","state":"wrong"})) }),
+                )
+                .route(
+                    "/token",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "private-password private-code initial",
+                        )
+                    }),
+                ),
+        )
+        .await;
+        let refresher = HttpOAuthRefresher::new();
+        let err = refresher.refresh(&cred).await.err().unwrap().to_string();
+        assert!(err.contains("400") && !err.contains("private") && !err.contains("initial"));
+        bootstrap(&mut cred);
+        let err = refresher.refresh(&cred).await.err().unwrap().to_string();
+        assert!(err.contains("state") && !err.contains("private"));
+        for url in [
+            "http://127.0.0.1:80@other.example/",
+            "http://example.test/",
+            "https://private@example.test/",
+        ] {
+            cred.pkce_bootstrap.as_mut().unwrap().auth_code_url = url.into();
+            let err = refresher.refresh(&cred).await.err().unwrap().to_string();
+            assert!(err.contains("auth_code_url") && !err.contains("private"));
+        }
     }
 }

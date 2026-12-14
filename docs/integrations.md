@@ -854,6 +854,51 @@ bind_addr = "0.0.0.0:51826"
 bridge_name = "Totem"
 ```
 
+### Ecobee
+
+**Start with [HomeKit accessories](#homekit-accessories)** if your thermostat supports HomeKit.
+Pair it on your home network using its HomeKit setup code. This works locally without the
+Ecobee cloud or a developer key.
+
+If you already have an [Ecobee API key](https://www.ecobee.com/home/developer/api/), you can
+use the [Ecobee plugin](../examples/plugins/ecobee/) instead. With the hub's vault enabled,
+run `totem plugins install examples/plugins/ecobee` from the repository, then add **Ecobee**
+in **Settings > Integrations**. Enter your API key and the refresh token issued when you
+authorized your application. The vault renews the sign-in.
+
+Each thermostat reports temperature and humidity. Change its mode or hold a temperature
+until the next scheduled change. Remote SmartSensors report temperature and occupancy.
+
+### CAME Connect
+
+The [CAME Connect plugin](../examples/plugins/came-connect/) lists gates from your
+[CAME Connect account](https://www.cameconnect.net/). Enable the hub's vault, then run
+`totem plugins install examples/plugins/came-connect` from the repository. Add **CAME Connect**
+in **Settings > Integrations** and enter your client ID, client secret, username and password.
+The vault handles sign-in and renewal.
+
+You can see whether the gate is open, closed, moving or offline, and ask it to open, close
+or stop. The hub protects each gate as a **Critical** device as soon as it appears. Family
+members need approval to move it. Assistants cannot open it.
+
+A gate appears only when its own command list in CAME Connect names a full opening
+(`opentotal`), `close` and `stop`, each with a number of its own. The plugin sends the numbers
+that list gives, because they differ between control boards and installations. The gateway and
+other devices on the account are left out, and so is a gate whose list does not name all three
+or gives two of them the same number. A gate that stands part way open shows as stopped.
+
+The hub reads each gate's list again every 15 minutes and after a restart. If a control board
+is set up again and its list changes, the gate follows the new numbers. If the new list can no
+longer run the gate, the gate stays in the app and still shows its state, but the hub sends it
+nothing until its list names all three again.
+
+Both cloud plugins have been tested with simulated services only. The CAME replies they are
+tested against follow what owners have published: a
+[ZN7 board's command list](https://github.com/sdeagh/came_connect/pull/27) and
+[status entries](https://github.com/sdeagh/came_connect/pull/26), the
+[status codes](https://community.home-assistant.io/t/came-connect-new-custom-integration/927639/7)
+and an [installation numbered the other way round](https://github.com/jasonmadigan/came-connect#commands).
+
 ### Genie Aladdin Connect
 
 `[aladdin]`. Connects to Genie garage door openers through the Aladdin Connect cloud service.
