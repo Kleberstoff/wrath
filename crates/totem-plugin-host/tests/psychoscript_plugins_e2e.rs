@@ -77,6 +77,7 @@ fn every_example_is_two_small_files_that_replay_their_recorded_replies() {
         "nuki",
         "ecobee",
         "came-connect",
+        "ring",
     ] {
         let loaded = load_plugin(&example(id), None).unwrap_or_else(|e| panic!("{id}: {e}"));
         let codec_lines = loaded.files.codec_text.lines().count();
@@ -84,6 +85,7 @@ fn every_example_is_two_small_files_that_replay_their_recorded_replies() {
         let (max_codec, max_manifest) = match id {
             "ecobee" => (75, 40),
             "came-connect" => (65, 55),
+            "ring" => (65, 40),
             _ => (65, 32),
         };
         assert!(
@@ -1170,6 +1172,202 @@ async fn a_command_that_arrives_while_the_grant_rotates_does_not_lose_the_new_gr
     );
 }
 
+/// The Ring plugin on a hub of its own, signed in to the loopback service with the token Ring
+/// first issued, ticked by hand on a clock the test moves.
+struct RingHub {
+    harness: totem_adapter_sdk::testing::TestHarness,
+    ticks: totem_plugin_host::engine::TickHandle,
+    clock: Arc<totem_plugin_host::engine::ManualClock>,
+    store: Arc<VaultStore>,
+    principal: PrincipalId,
+}
+
+async fn ring_hub(origin: &str) -> RingHub {
+    use totem_adapter_vault::OAuthCredential;
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let loaded = load_with(
+        "ring",
+        &[(oauth::RING_API, origin), (oauth::RING_OAUTH, origin)],
+    );
+    let derived = &loaded.derived;
+    let plan = derived.http.oauth.as_ref().unwrap();
+    assert!(plan.bootstrap.is_none(), "Ring signs in with a refresh token only");
+    let store = Arc::new(VaultStore::in_memory());
+    store
+        .put(SecretEntry::new(
+            derived.principal(),
+            "hardware_id",
+            vec!["127.0.0.1".to_string()],
+            SecretKind::StaticToken,
+            SecretValue::from_utf8("test-hardware"),
+            None,
+        ))
+        .unwrap();
+    let broker = Arc::new(EgressBroker::with_http_oauth(Arc::clone(&store)));
+    broker
+        .oauth()
+        .store_credential(
+            derived.principal(),
+            OAUTH_ACCESS,
+            OAuthCredential {
+                token_url: plan.token_url.clone(),
+                token_auth: plan.token_auth,
+                client_id: "ring_official_android".into(),
+                client_secret: None,
+                pkce_bootstrap: None,
+                refresh_token: Some(SecretValue::from_utf8("ring-initial")),
+                access_token: SecretValue::new(Vec::new()),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                expires_at: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let transport = HostTransport::http(
+        broker,
+        derived.adapter_manifest("0.1.0"),
+        derived.egress_options(),
+    );
+    let clock = hub::clock();
+    let (adapter, ticks) = PluginAdapter::new(
+        derived.clone(),
+        "0.1.0",
+        loaded.codec,
+        Arc::new(transport),
+        Arc::new(MemoryKv::new()),
+        vec![],
+    )
+    .unwrap()
+    .with_clock(clock.clone())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    RingHub {
+        harness,
+        ticks,
+        clock,
+        store,
+        principal: derived.principal(),
+    }
+}
+
+/// Ring, read from its cloud: the refresh token is replaced at first use and the newest one is
+/// used next, the access token never reaches the codec, and every press is published once:
+/// a press that stays in the history for several reads, and each of two that fall between
+/// two reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ring_publishes_each_press_once_and_keeps_its_rotated_token() {
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    let RingHub {
+        harness,
+        ticks,
+        store,
+        principal,
+        ..
+    } = ring_hub(&origin).await;
+    let path = "/ring/d-7001";
+
+    ticks.tick().await;
+    let name = harness
+        .next_fact_matching(path, hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(name.payload["name"], "[REDACTED]");
+
+    // Nobody has pressed it: the doorbell reports its battery and no motion, and no press.
+    ticks.tick().await;
+    let battery = harness
+        .next_fact_matching(path, hub::schema("battery@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(battery.payload["level"], 87);
+    let motion = harness
+        .next_fact_matching(path, hub::schema("motion@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(motion.payload["detected"], false);
+
+    // One press, read three times: one press is published, without the name the codec gave it.
+    cloud.ring_presses.store(1, Ordering::SeqCst);
+    let brief = Duration::from_millis(300);
+    ticks.tick().await;
+    let press = harness
+        .next_fact_matching(path, hub::schema("button@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(press.payload, json!({"action":"press"}));
+    for _ in 0..2 {
+        let reads = cloud.ring_reads.load(Ordering::SeqCst);
+        ticks.tick().await;
+        assert!(
+            harness
+                .next_fact_matching(path, hub::schema("button@1"), brief)
+                .await
+                .is_err(),
+            "a press already published was published again"
+        );
+        assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
+    }
+
+    // Two more presses before the next read: the history now holds three, newest first. Both
+    // new ones are published, not only the newest, and the first is not published again.
+    cloud.ring_presses.store(3, Ordering::SeqCst);
+    ticks.tick().await;
+    for nth in ["first", "second"] {
+        let press = harness
+            .next_fact_matching(path, hub::schema("button@1"), WAIT)
+            .await
+            .unwrap_or_else(|_| panic!("the {nth} of two presses in one read was lost"));
+        assert_eq!(press.payload, json!({"action":"press"}));
+    }
+    assert!(
+        harness
+            .next_fact_matching(path, hub::schema("button@1"), brief)
+            .await
+            .is_err(),
+        "two new presses were published as three"
+    );
+    // The same three stay in every reply that follows, and none is published again.
+    for _ in 0..3 {
+        let reads = cloud.ring_reads.load(Ordering::SeqCst);
+        ticks.tick().await;
+        assert!(
+            harness
+                .next_fact_matching(path, hub::schema("button@1"), brief)
+                .await
+                .is_err(),
+            "a press already published was published again"
+        );
+        assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
+    }
+
+    // A press after those is a new event again.
+    cloud.ring_presses.store(4, Ordering::SeqCst);
+    ticks.tick().await;
+    let press = harness
+        .next_fact_matching(path, hub::schema("button@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(press.payload, json!({"action":"press"}));
+
+    // The replaced refresh token was the one offered next, and what the vault holds is the
+    // newest access token, under the one handle a plugin may name.
+    assert_eq!(cloud.ring_refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store
+            .get(&principal, OAUTH_ACCESS)
+            .unwrap()
+            .unwrap()
+            .value
+            .as_str()
+            .unwrap(),
+        "ring-fresh"
+    );
+}
+
 /// A CAME gate is run by the numbers its own board listed when it was found, and they are
 /// remembered across restarts. The board is set up again while the hub is off, so that one
 /// number both opens and closes. The hub must not go on sending what it remembers: once the
@@ -1303,4 +1501,44 @@ async fn a_gate_whose_board_was_set_up_again_is_not_run_by_the_numbers_it_had() 
     ticks.tick().await;
     assert_eq!(run(&harness, "open").await, Ok(json!("opening")));
     assert_eq!(sent(), 4);
+}
+
+/// Whether a doorbell is online comes with the device list, read every 15 minutes; its presses
+/// come with its history, read every 20 seconds. A doorbell that was offline when the list was
+/// read, and is pressed once it is back, is heard at the next read of its history: the press is
+/// not held back, and the doorbell is not called down, until the list is read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ring_doorbell_that_came_back_is_heard_before_the_device_list_is_read_again() {
+    let (origin, cloud) = oauth::start().await;
+    cloud.ring_offline.store(true, Ordering::SeqCst);
+    let RingHub {
+        harness,
+        ticks,
+        clock,
+        ..
+    } = ring_hub(&origin).await;
+    let path = "/ring/d-7001";
+    let next = |name: &'static str| harness.next_fact_matching(path, hub::schema(name), WAIT);
+
+    ticks.tick().await;
+    next("name@1").await.unwrap();
+    ticks.tick().await;
+    assert_eq!(next("availability@1").await.unwrap().payload["status"], "down");
+
+    // Half a minute after the list said "offline" it is back and has been pressed. The list
+    // itself is not read again for a quarter of an hour.
+    clock.advance(30_000);
+    cloud.ring_pressed_at.store(40, Ordering::SeqCst);
+    cloud.ring_presses.store(1, Ordering::SeqCst);
+    ticks.tick().await;
+    assert_eq!(
+        next("availability@1").await.unwrap().payload["status"],
+        "up",
+        "a doorbell that recorded a press was still called down"
+    );
+    let press = next("button@1")
+        .await
+        .expect("a press was held back by what the device list said earlier");
+    assert_eq!(press.payload, json!({"action":"press"}));
+    assert_eq!(next("motion@1").await.unwrap().payload["detected"], false);
 }

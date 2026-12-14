@@ -1033,8 +1033,15 @@ async fn button_presses_are_never_deduplicated_while_stateful_traits_are() {
             let v: Value =
                 serde_json::from_slice(reply).map_err(|e| CodecError::Malformed(e.to_string()))?;
             let mut map = FactMap::new();
+            if let Some(history) = v.get("history") {
+                map.insert("button".to_string(), history.clone());
+            }
             if let Some(press) = v.get("press") {
-                map.insert("button".to_string(), json!({ "press": press }));
+                let mut button = json!({ "press": press });
+                if let Some(event) = v.get("event") {
+                    button["event"] = event.clone();
+                }
+                map.insert("button".to_string(), button);
             }
             if let Some(on) = v.get("on") {
                 map.insert("switch".to_string(), json!({ "on": on }));
@@ -1102,6 +1109,64 @@ remote = ["button", "switch"]
         second_switches.is_empty(),
         "unchanged switch must remain deduplicated"
     );
+    // A codec that reads a history sees one press in every reply for a while. It names the
+    // press, and a named press is published once, without its name.
+    let named = |event: Value| {
+        let reply = json!({ "press": "single", "event": event }).to_string().into_bytes();
+        Script::new(move |_| Ok(Reply::Datagram(reply.clone())))
+            .with_broadcast(|_| vec![("192.168.1.50".to_string(), b"ok".to_vec())])
+    };
+    let history = named(json!("e-1"));
+    let published = tick(&mut engine, history.as_ref()).await;
+    let presses = facts(&published, "button");
+    assert_eq!(presses.len(), 1);
+    assert_eq!(*presses[0].1, json!({ "press": "single" }), "the name stays in the host");
+    for _ in 0..2 {
+        let again = tick(&mut engine, history.as_ref()).await;
+        assert!(
+            facts(&again, "button").is_empty(),
+            "a press already published was published again"
+        );
+    }
+    let another = named(json!("e-2"));
+    let published = tick(&mut engine, another.as_ref()).await;
+    assert_eq!(facts(&published, "button").len(), 1, "a second press is a new event");
+
+    // Two presses between two reads come as a list, oldest first. Both are published, in that
+    // order, and the same list read again publishes nothing.
+    let history = |presses: Value| {
+        let reply = json!({ "history": presses }).to_string().into_bytes();
+        Script::new(move |_| Ok(Reply::Datagram(reply.clone())))
+            .with_broadcast(|_| vec![("192.168.1.50".to_string(), b"ok".to_vec())])
+    };
+    let press = |press: &str, event: &str| json!({ "press": press, "event": event });
+    let two = history(json!([press("single", "e-2"), press("double", "e-3"), press("long", "e-4")]));
+    let published = tick(&mut engine, two.as_ref()).await;
+    let presses: Vec<&Value> = facts(&published, "button").into_iter().map(|(_, p)| p).collect();
+    assert_eq!(
+        presses,
+        [&json!({ "press": "double" }), &json!({ "press": "long" })],
+        "e-2 was published before; the two new presses are both published, oldest first"
+    );
+    for _ in 0..2 {
+        let again = tick(&mut engine, two.as_ref()).await;
+        assert!(facts(&again, "button").is_empty(), "the same history published a press again");
+    }
+    // Of a list longer than the host remembers, the newest are published, and none of them
+    // again while the list stays the same.
+    let most = totem_plugin_host::engine::MAX_SEEN_EVENTS;
+    let many: Vec<Value> = (0..most + 4).map(|n| press("single", &format!("m-{n}"))).collect();
+    let long = history(Value::Array(many));
+    assert_eq!(facts(&tick(&mut engine, long.as_ref()).await, "button").len(), most);
+    assert!(facts(&tick(&mut engine, long.as_ref()).await, "button").is_empty());
+
+    // A name that cannot tell presses apart publishes nothing rather than everything.
+    let too_long = "x".repeat(totem_plugin_host::engine::MAX_EVENT_ID_BYTES + 1);
+    for unusable in [json!(""), json!(7), json!(too_long)] {
+        let script = named(unusable.clone());
+        let dropped = tick(&mut engine, script.as_ref()).await;
+        assert!(facts(&dropped, "button").is_empty(), "{unusable}");
+    }
 }
 
 /// A cloud that lists ids only: each is asked what it is before it is a device, and its own
