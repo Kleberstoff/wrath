@@ -307,6 +307,8 @@ impl TotemClientBuilder {
 /// `Debug` always redacts the capability token.
 #[derive(Clone)]
 pub struct TotemClient {
+    #[cfg(feature = "in-process")]
+    local: Option<local::Transport>,
     base: Url,
     base_str: String,
     token: Option<String>,
@@ -316,6 +318,64 @@ pub struct TotemClient {
     max_response_bytes: usize,
     max_sse_line_bytes: usize,
     max_sse_frame_bytes: usize,
+}
+
+/// Development-only, request/response transport for isolated kernel tests.
+/// No tokens, sockets or fallback to the network.
+#[cfg(feature = "in-process")]
+pub mod local {
+    use super::*;
+    use tokio::sync::{mpsc, oneshot};
+
+    pub type Reply<T> = oneshot::Sender<Result<T, ClientError>>;
+
+    pub enum Exchange {
+        Directory(Reply<DevicesResponse>),
+        Json {
+            path: String,
+            body: serde_json::Value,
+            reply: Reply<serde_json::Value>,
+        },
+        Request {
+            body: SubmitRequestBody,
+            expected: Option<Uuid>,
+            key: Option<String>,
+            reply: Reply<RequestResponse>,
+        },
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Transport(mpsc::Sender<Exchange>);
+
+    impl Transport {
+        pub(super) async fn ask<T>(&self, request: impl FnOnce(Reply<T>) -> Exchange)
+            -> Result<T, ClientError>
+        {
+            let (tx, rx) = oneshot::channel();
+            self.0.send(request(tx)).await.map_err(|_| ClientError::MissingToken)?;
+            rx.await.map_err(|_| ClientError::MissingToken)?
+        }
+
+        pub(super) async fn json<T: serde::de::DeserializeOwned>(
+            &self, path: &str, body: serde_json::Value,
+        ) -> Result<T, ClientError> {
+            let value = self.ask(|reply| Exchange::Json { path: path.into(), body, reply }).await?;
+            serde_json::from_value(value).map_err(|e| ClientError::Decode(e.to_string()))
+        }
+    }
+
+    impl TotemClient {
+        pub fn isolate(&mut self) -> mpsc::Receiver<Exchange> {
+            let (tx, rx) = mpsc::channel(8);
+            self.token = None;
+            self.local = Some(Transport(tx));
+            rx
+        }
+
+        pub fn isolated(&self) -> bool {
+            self.local.is_some()
+        }
+    }
 }
 
 impl fmt::Debug for TotemClient {
@@ -398,6 +458,8 @@ impl TotemClient {
             .build()?;
 
         Ok(Self {
+            #[cfg(feature = "in-process")]
+            local: None,
             base: config.base_url,
             base_str,
             token,
@@ -471,6 +533,10 @@ impl TotemClient {
         &self,
         suffix: &str,
     ) -> Result<T, ClientError> {
+        #[cfg(feature = "in-process")]
+        if let Some(transport) = &self.local {
+            return transport.json(suffix, serde_json::Value::Null).await;
+        }
         let token = self.require_token()?;
         let resp = self
             .http
@@ -487,6 +553,10 @@ impl TotemClient {
         B: serde::Serialize + ?Sized,
         T: serde::de::DeserializeOwned,
     {
+        #[cfg(feature = "in-process")]
+        if let Some(transport) = &self.local {
+            return transport.json(suffix, serde_json::json!(body)).await;
+        }
         let token = self.require_token()?;
         let resp = self
             .http
@@ -503,6 +573,10 @@ impl TotemClient {
         &self,
         suffix: &str,
     ) -> Result<T, ClientError> {
+        #[cfg(feature = "in-process")]
+        if let Some(transport) = &self.local {
+            return transport.json(suffix, serde_json::Value::Null).await;
+        }
         let resp = self
             .http
             .get(self.endpoint(suffix))
@@ -550,6 +624,10 @@ impl TotemClient {
 
     /// Fetch the visible inventory and the hub's current command gates together.
     pub async fn device_policies(&self) -> Result<DevicesResponse, ClientError> {
+        #[cfg(feature = "in-process")]
+        if let Some(transport) = &self.local {
+            return transport.ask(local::Exchange::Directory).await;
+        }
         let resp = self.http.get(self.endpoint("/v1/devices"))
             .query(&[("policy", true)]).bearer_auth(self.require_token()?).timeout(self.request_timeout).send().await?;
         self.parse_json_response(resp).await
@@ -594,6 +672,12 @@ impl TotemClient {
     /// Bind a change to the inventoried device and optionally coalesce retries.
     pub async fn send_bound_request(&self, req: &SubmitRequestBody, expected: Option<Uuid>, key: Option<&str>)
         -> Result<RequestResponse, ClientError> {
+        #[cfg(feature = "in-process")]
+        if let Some(transport) = &self.local {
+            return transport.ask(|reply| local::Exchange::Request {
+                body: req.clone(), expected, key: key.map(str::to_owned), reply,
+            }).await;
+        }
         let token = self.require_token()?;
         let mut clamped = req.clone();
         clamped.deadline_ms = clamp_deadline_ms(clamped.deadline_ms);
@@ -1086,6 +1170,35 @@ mod tests {
         assert_eq!(client.request_deadline_grace, MIN_CONFIGURED_TIMEOUT);
         assert_eq!(client.max_sse_line_bytes, MIN_CONFIGURED_SSE_BYTES);
         assert_eq!(client.max_sse_frame_bytes, MIN_CONFIGURED_SSE_BYTES);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[tokio::test]
+    async fn isolated_public_reads_use_only_the_local_exchange() {
+        let mut client = TotemClient::new("http://simulation.invalid", None).unwrap();
+        let mut requests = client.isolate();
+        let serve = async {
+            for (expected, response) in [
+                ("/v1/hub", json!({"name":"Totem","version":"1","hub_id":"sim","api":"v1"})),
+                ("/v1/health", json!({"status":"ok","bus_id":"sim","adapters_running":0})),
+                ("/v1/openapi.json", json!({"openapi":"3.1.0"})),
+            ] {
+                let Some(local::Exchange::Json { path, body, reply }) = requests.recv().await else {
+                    panic!("expected a local read of {expected}");
+                };
+                assert_eq!(path, expected);
+                assert!(body.is_null());
+                reply.send(Ok(response)).unwrap();
+            }
+            drop(requests);
+        };
+        let read = async {
+            assert_eq!(client.hub().await.unwrap().hub_id, "sim");
+            assert_eq!(client.health().await.unwrap().bus_id.as_str(), "sim");
+            assert_eq!(client.openapi().await.unwrap()["openapi"], "3.1.0");
+            assert!(matches!(client.hub().await, Err(ClientError::MissingToken)));
+        };
+        tokio::join!(serve, read);
     }
 
     #[tokio::test]
