@@ -1551,58 +1551,89 @@ fn register_television(reg: &mut ProjectionRegistry) {
 fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
     let state = schema("thermostat@1");
     let request = schema("thermostat.request@1");
-    reg.register_rule(SchemaProjectionRule {
-        name: "thermostat_thresholds".to_string(),
-        service_type: hap_uuid::THERMOSTAT.to_string(),
-        required_schemas: vec![state.clone()],
-        any_of_schemas: Vec::new(),
-        excluded_if_present: Vec::new(),
-        safety: SafetyClass::Standard,
-        characteristics: vec![
-            rw_float(
-                hap_uuid::COOLING_THRESHOLD_TEMPERATURE,
-                &state,
-                &request,
-                &["cooling_threshold"],
-                "cooling_threshold",
-                10.0,
-                38.0,
-                Some(HapUnit::Celsius),
-                24.0,
-            ),
-            rw_float(
-                hap_uuid::HEATING_THRESHOLD_TEMPERATURE,
-                &state,
-                &request,
-                &["heating_threshold"],
-                "heating_threshold",
-                10.0,
-                38.0,
-                Some(HapUnit::Celsius),
-                20.0,
-            ),
-            ro_float(
-                hap_uuid::CURRENT_RELATIVE_HUMIDITY,
-                &state,
-                &["humidity", "current_humidity"],
-                0.0,
-                100.0,
-                Some(HapUnit::Percentage),
-                50.0,
-            ),
-            rw_float(
-                hap_uuid::TARGET_RELATIVE_HUMIDITY,
-                &state,
-                &request,
-                &["target_humidity"],
-                "target_humidity",
-                0.0,
-                100.0,
-                Some(HapUnit::Percentage),
-                50.0,
-            ),
-        ],
-    });
+    // Native setpoint writes use the fields checked by the shared home safety ranges.
+    // The separate request schema keeps its original extension keys.
+    for (name, required, excluded, cooling, heating, humidity) in [
+        (
+            "thermostat_thresholds",
+            vec![state.clone()],
+            vec![request.clone()],
+            "cool_setpoint_celsius",
+            "heat_setpoint_celsius",
+            "target_humidity_percent",
+        ),
+        (
+            "thermostat_request_thresholds",
+            vec![state.clone(), request.clone()],
+            vec![],
+            "cooling_threshold",
+            "heating_threshold",
+            "target_humidity",
+        ),
+    ] {
+        reg.register_rule(SchemaProjectionRule {
+            name: name.to_string(),
+            service_type: hap_uuid::THERMOSTAT.to_string(),
+            required_schemas: required,
+            any_of_schemas: Vec::new(),
+            excluded_if_present: excluded,
+            safety: SafetyClass::Standard,
+            characteristics: vec![
+                rw_float(
+                    hap_uuid::COOLING_THRESHOLD_TEMPERATURE,
+                    &state,
+                    &request,
+                    &[
+                        "cool_setpoint_celsius",
+                        "cooling_threshold_celsius",
+                        "cool_celsius",
+                        "cooling_threshold",
+                    ],
+                    cooling,
+                    10.0,
+                    38.0,
+                    Some(HapUnit::Celsius),
+                    24.0,
+                ),
+                rw_float(
+                    hap_uuid::HEATING_THRESHOLD_TEMPERATURE,
+                    &state,
+                    &request,
+                    &[
+                        "heat_setpoint_celsius",
+                        "heating_threshold_celsius",
+                        "heat_celsius",
+                        "heating_threshold",
+                    ],
+                    heating,
+                    10.0,
+                    38.0,
+                    Some(HapUnit::Celsius),
+                    20.0,
+                ),
+                ro_float(
+                    hap_uuid::CURRENT_RELATIVE_HUMIDITY,
+                    &state,
+                    &["humidity_percent", "humidity", "current_humidity"],
+                    0.0,
+                    100.0,
+                    Some(HapUnit::Percentage),
+                    50.0,
+                ),
+                rw_float(
+                    hap_uuid::TARGET_RELATIVE_HUMIDITY,
+                    &state,
+                    &request,
+                    &["target_humidity_percent", "target_humidity"],
+                    humidity,
+                    0.0,
+                    100.0,
+                    Some(HapUnit::Percentage),
+                    50.0,
+                ),
+            ],
+        });
+    }
 }
 
 /// Extra `Window Covering` (`8C`) characteristics: hold position, both tilt axes and

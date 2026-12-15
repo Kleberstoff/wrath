@@ -1690,11 +1690,12 @@ pub fn service_attributes(service_type: &str) -> ServiceAttributes {
     }
 }
 
-/// Returns `true` for the two metadata-only services that must never become an
-/// accessory's primary service.
-fn is_metadata_service(norm_service_type: &str) -> bool {
-    norm_service_type == norm_hap_type(hap_uuid::ACCESSORY_INFORMATION)
-        || norm_service_type == norm_hap_type(hap_uuid::PROTOCOL_INFORMATION)
+/// Information and battery services only describe an accessory.
+fn can_be_primary(service_type: &str) -> bool {
+    !matches!(
+        norm_hap_type(service_type).as_str(),
+        hap_uuid::ACCESSORY_INFORMATION | hap_uuid::PROTOCOL_INFORMATION | hap_uuid::BATTERY_SERVICE
+    )
 }
 
 /// Builds a read-only `0 = NotDetected / 1 = Detected` sensor characteristic
@@ -1997,66 +1998,87 @@ fn encode_lock_target(v: &Value) -> Option<Value> {
     Some(json!({ "locked": target == 1, "target_state": target }))
 }
 
+fn thermo_mode(raw: &Value) -> Option<u64> {
+    if let Some(n) = raw.as_u64() {
+        return Some(n.min(3));
+    }
+    match raw.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "off" | "idle" => Some(0),
+        "heat" | "heating" => Some(1),
+        "cool" | "cooling" => Some(2),
+        "auto" | "heat_cool" => Some(3),
+        _ => None,
+    }
+}
+
+// The selected mode is a target, not proof the equipment is running.
 fn extract_thermo_current_mode(v: &Value) -> Option<Value> {
-    v.get("current_mode")
-        .and_then(Value::as_u64)
-        .map(|n| json!(n.min(2)))
+    if let Some(action) = v.get("hvac_action").and_then(thermo_mode).filter(|n| *n <= 2) {
+        return Some(json!(action));
+    }
+    let heating = v.get("heating").and_then(Value::as_bool);
+    let cooling = v.get("cooling").and_then(Value::as_bool);
+    match (heating, cooling) {
+        (Some(true), _) => Some(json!(1)),
+        (_, Some(true)) => Some(json!(2)),
+        (None, None) => v.get("current_mode").and_then(thermo_mode).map(|n| json!(n.min(2))),
+        _ => Some(json!(0)),
+    }
 }
 
 /// `thermostat@1` -> HAP `TargetHeatingCoolingState` (0 off, 1 heat, 2 cool, 3 auto).
-///
-/// `target_mode` as HAP's number or a word, else the `mode` the thermostat says it is in: a
-/// thermostat set from the hub, or on the wall, reports its mode, and that is the target.
 fn extract_thermo_target_mode(v: &Value) -> Option<Value> {
-    fn mode_number(raw: &Value) -> Option<u64> {
-        if let Some(n) = raw.as_u64() {
-            return Some(n.min(3));
-        }
-        match raw.as_str()?.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(0),
-            "heat" | "heating" => Some(1),
-            "cool" | "cooling" => Some(2),
-            "auto" | "heat_cool" => Some(3),
-            _ => None,
-        }
-    }
-    v.get("target_mode")
-        .and_then(mode_number)
-        .or_else(|| v.get("mode").and_then(mode_number))
+    v.get("mode")
+        .and_then(thermo_mode)
+        .or_else(|| v.get("target_mode").and_then(thermo_mode))
         .map(|n| json!(n))
 }
 
 fn encode_thermo_target_mode(v: &Value) -> Option<Value> {
-    let mode = v.as_u64().filter(|&n| n <= 3)?;
-    Some(json!({ "target_mode": mode }))
+    let mode = match v.as_u64()? {
+        0 => "off",
+        1 => "heat",
+        2 => "cool",
+        3 => "auto",
+        _ => return None,
+    };
+    Some(json!({ "mode": mode }))
 }
 
 fn extract_thermo_current_temp(v: &Value) -> Option<Value> {
-    v.get("current_temp")
-        .or_else(|| v.get("celsius"))
-        .and_then(Value::as_f64)
+    ["current_celsius", "current_temp", "celsius"]
+        .iter()
+        .find_map(|key| v.get(*key).and_then(Value::as_f64))
         .map(|t| json!(t))
 }
 
 fn extract_thermo_target_temp(v: &Value) -> Option<Value> {
-    v.get("target_temp")
-        .and_then(Value::as_f64)
+    ["target_celsius", "target_temp"]
+        .iter()
+        .find_map(|key| v.get(*key).and_then(Value::as_f64))
         .map(|t| json!(t.clamp(10.0, 38.0)))
 }
 
 fn encode_thermo_target_temp(v: &Value) -> Option<Value> {
     let temp = v.as_f64()?;
-    Some(json!({ "target_temp": temp.clamp(10.0, 38.0) }))
+    Some(json!({ "target_celsius": temp.clamp(10.0, 38.0) }))
 }
 
 fn extract_thermo_units(v: &Value) -> Option<Value> {
-    v.get("display_units")
-        .and_then(Value::as_u64)
-        .map(|n| json!(n.min(1)))
+    let units = v.get("display_units")?;
+    match units.as_str() {
+        Some("celsius") => Some(json!(0)),
+        Some("fahrenheit") => Some(json!(1)),
+        _ => units.as_u64().map(|n| json!(n.min(1))),
+    }
 }
 
 fn encode_thermo_units(v: &Value) -> Option<Value> {
-    let units = v.as_u64().filter(|&n| n <= 1)?;
+    let units = match v.as_u64()? {
+        0 => "celsius",
+        1 => "fahrenheit",
+        _ => return None,
+    };
     Some(json!({ "display_units": units }))
 }
 
@@ -2462,6 +2484,7 @@ struct LiveService {
 struct LiveAccessory {
     aid: u64,
     thing_id: Option<ThingId>,
+    sibling_availability: Option<ThingId>,
     primary_path: Option<Path>,
     services: Vec<LiveService>,
 }
@@ -2531,6 +2554,8 @@ pub struct BridgeMapper {
     /// across topology refreshes. Both type components are stored as normalized
     /// short HAP UUIDs.
     cached_values: HashMap<ThingId, Arc<CachedValues>>,
+    /// Things without a reachability report are readable by default.
+    unavailable: HashSet<ThingId>,
     /// `ThingId -> AID` persistence changes recorded by [`BridgeMapper::sync_things`] and not
     /// yet taken by [`BridgeMapper::take_pending_aid_writes`].
     ///
@@ -2569,6 +2594,7 @@ impl BridgeMapper {
             next_aid: MIN_BRIDGED_AID,
             accessories: BTreeMap::new(),
             cached_values: HashMap::new(),
+            unavailable: HashSet::new(),
             pending_aid_writes: Vec::new(),
             dropped_things: 0,
             labels: Arc::default(),
@@ -2671,6 +2697,7 @@ impl BridgeMapper {
         LiveAccessory {
             aid: BRIDGE_ROOT_AID,
             thing_id: None,
+            sibling_availability: None,
             primary_path: None,
             services: vec![info, proto],
         }
@@ -2699,28 +2726,68 @@ impl BridgeMapper {
             new_accessories.insert(BRIDGE_ROOT_AID, Arc::new(self.build_root_accessory()));
         }
 
-        let mut eligible: Vec<(&ThingRecord, HashSet<SchemaName>)> = Vec::new();
+        let paths: HashSet<_> = records.iter().map(|r| r.primary_path.as_str()).collect();
+        let mut availability_by_parent = HashMap::new();
+        let registry = Arc::clone(&self.registry);
+        let mut eligible = Vec::new();
         for rec in sorted {
-            // Never bridge internal system bus Things or the bridge itself.
-            if rec.primary_path.as_str().starts_with("/system/")
-                || rec.primary_path.as_str().starts_with("/adapters/homekit")
-            {
+            // The system and adapter namespaces describe the hub, not its devices.
+            let path = rec.primary_path.as_str();
+            if path.starts_with("/system/") || path.starts_with("/adapters/") {
                 continue;
+            }
+
+            // Zigbee reports reachability on a sibling of the device's channels.
+            if let Some(parent) = path.strip_suffix("/availability") {
+                if rec.schemas_emitted.iter().any(|s| s.as_str() == "availability@1") {
+                    availability_by_parent.insert(parent, rec);
+                }
             }
 
             let mut all_schemas: HashSet<SchemaName> = HashSet::new();
             all_schemas.extend(rec.schemas_emitted.iter().cloned());
             all_schemas.extend(rec.schemas_accepted.iter().cloned());
 
-            if self.registry.project(&all_schemas).is_empty() {
+            // A scene, environment feed or integration status is not an accessory.
+            // A real device can also report these facts or be named "status".
+            let status_path = path.ends_with("/status");
+            let mut device_schemas = all_schemas.iter().filter(|schema| {
+                !matches!(schema.family(), "availability" | "name" | "identify")
+            });
+            let device = device_schemas.clone().any(|schema| match schema.family() {
+                "scene" | "sun" | "weather" => false,
+                family if status_path => !matches!(
+                    family.rsplit('.').next(),
+                    Some("status" | "health" | "availability")
+                ),
+                _ => true,
+            });
+            if !device {
                 continue;
             }
-            eligible.push((rec, all_schemas));
+            let rules = registry.project(&all_schemas);
+            if rules.is_empty() {
+                continue;
+            }
+            if !rules.iter().any(|r| can_be_primary(&r.service_type)) {
+                // A dedicated battery monitor is a device. A channel below another
+                // Thing or named for its battery is only a part of that device.
+                let monitor = !status_path
+                    && device_schemas.all(|s| s.as_str() == "battery@1")
+                    && path.rsplit_once('/').is_some_and(|(parent, leaf)| {
+                        !paths.contains(parent)
+                            && !leaf.split(['-', '_']).any(|part| part == "battery")
+                    });
+                if !monitor {
+                    continue;
+                }
+            }
+            eligible.push((rec, rules));
         }
 
         // Collect all currently active ThingIds BEFORE allocating so slot reclamation
         // can never steal a persisted AID from another active Thing later in the list.
-        let active_thing_ids: HashSet<ThingId> =
+        let mut active_thing_ids: HashSet<ThingId> =
             eligible.iter().map(|(rec, _)| rec.thing_id).collect();
 
         let mut dropped_at_cap = 0usize;
@@ -2729,9 +2796,10 @@ impl BridgeMapper {
             // A standalone accessory IS the Thing: exactly one projectable Thing becomes
             // the accessory at `AID = 1`. Everything else is counted as dropped so an
             // operator learns about it instead of losing it silently.
-            if let Some((rec, all_schemas)) = eligible.first() {
-                let matched_rules = self.registry.project(all_schemas);
-                let mut acc = self.build_bridged_accessory(BRIDGE_ROOT_AID, rec, &matched_rules);
+            if let Some((rec, rules)) = eligible.first() {
+                let mut acc = self.build_bridged_accessory(
+                    BRIDGE_ROOT_AID, rec, rules, &availability_by_parent,
+                );
                 // A standalone accessory is a complete HAP accessory, so it carries its own
                 // `Protocol Information` service in addition to `Accessory Information`.
                 let next_iid = acc
@@ -2764,7 +2832,7 @@ impl BridgeMapper {
             }
             dropped_at_cap = eligible.len().saturating_sub(1);
         } else {
-            for (index, (rec, all_schemas)) in eligible.iter().enumerate() {
+            for (index, (rec, rules)) in eligible.iter().enumerate() {
                 let aid = match self.thing_to_aid.get(&rec.thing_id).copied() {
                     Some(existing) => existing,
                     None => {
@@ -2785,12 +2853,14 @@ impl BridgeMapper {
                     }
                 };
 
-                let matched_rules = self.registry.project(all_schemas);
-                let acc = self.build_bridged_accessory(aid, rec, &matched_rules);
+                let acc = self.build_bridged_accessory(aid, rec, rules, &availability_by_parent);
                 new_accessories.insert(aid, Arc::new(acc));
             }
         }
 
+        // Reachability sources need no accessory slot, but their facts survive a refresh.
+        active_thing_ids.extend(availability_by_parent.into_values().map(|rec| rec.thing_id));
+        self.unavailable.retain(|id| active_thing_ids.contains(id));
         self.dropped_things = dropped_at_cap;
         if dropped_at_cap > 0 {
             tracing::warn!(
@@ -2864,12 +2934,12 @@ impl BridgeMapper {
         aid: u64,
         rec: &ThingRecord,
         rules: &[&SchemaProjectionRule],
+        availability_by_parent: &HashMap<&str, &ThingRecord>,
     ) -> LiveAccessory {
-        // The kind comes from the main service: the first rule that is not the battery.
+        // The primary service determines the device kind.
         let kind = rules
             .iter()
-            .find(|r| norm_hap_type(&r.service_type) != norm_hap_type(hap_uuid::BATTERY_SERVICE))
-            .or_else(|| rules.first())
+            .find(|r| can_be_primary(&r.service_type))
             .map_or_else(|| "Device".to_string(), |r| crate::labels::kind_words(&r.name));
         let label = self
             .labels
@@ -3021,6 +3091,13 @@ impl BridgeMapper {
         LiveAccessory {
             aid,
             thing_id: Some(rec.thing_id),
+            sibling_availability: rec
+                .primary_path
+                .as_str()
+                .rsplit_once('/')
+                .and_then(|(parent, _)| availability_by_parent.get(parent))
+                .filter(|source| source.owner == rec.owner)
+                .map(|source| source.thing_id),
             primary_path: Some(rec.primary_path.clone()),
             services,
         }
@@ -3070,7 +3147,7 @@ impl BridgeMapper {
                 let primary_iid = acc
                     .services
                     .iter()
-                    .find(|svc| !is_metadata_service(&norm_hap_type(&svc.hap_type)))
+                    .find(|svc| can_be_primary(&svc.hap_type))
                     .map(|svc| svc.iid);
 
                 let services = acc
@@ -3144,14 +3221,18 @@ impl BridgeMapper {
         json!({ "accessories": list })
     }
 
-    fn characteristic(&self, aid: u64, iid: u64) -> Result<&LiveCharacteristic, HapStatus> {
-        self.accessories
-            .get(&aid)
-            .ok_or(HapStatus::ResourceDoesNotExist)?
-            .services
+    fn characteristic(
+        &self,
+        aid: u64,
+        iid: u64,
+    ) -> Result<(&LiveAccessory, &LiveService, &LiveCharacteristic), HapStatus> {
+        let acc = self.accessories.get(&aid).ok_or(HapStatus::ResourceDoesNotExist)?;
+        acc.services
             .iter()
-            .flat_map(|service| &service.characteristics)
-            .find(|ch| ch.iid == iid)
+            .find_map(|service| {
+                service.characteristics.iter().find(|ch| ch.iid == iid)
+                    .map(|ch| (acc.as_ref(), service, ch))
+            })
             .ok_or(HapStatus::ResourceDoesNotExist)
     }
 
@@ -3164,7 +3245,8 @@ impl BridgeMapper {
     /// motorized doors, security systems, valves), which is exactly the set whose writes
     /// are dispatched through wrath-core's Critical `Ask`/pin machinery.
     pub fn requires_timed_write(&self, aid: u64, iid: u64) -> Result<bool, HapStatus> {
-        Ok(self.characteristic(aid, iid)?.requires_timed_write)
+        let (_, _, ch) = self.characteristic(aid, iid)?;
+        Ok(ch.requires_timed_write)
     }
 
     /// Reads a single `(aid, iid)` characteristic value for `GET /characteristics`.
@@ -3172,7 +3254,15 @@ impl BridgeMapper {
     /// Addressing is by IID, so full and short UUID spellings are irrelevant here;
     /// any type comparison in this mapper runs on normalized short forms.
     pub fn read_characteristic(&self, aid: u64, iid: u64) -> Result<Value, HapStatus> {
-        let ch = self.characteristic(aid, iid)?;
+        let (acc, service, ch) = self.characteristic(aid, iid)?;
+        if service.hap_type != hap_uuid::ACCESSORY_INFORMATION
+            && [acc.thing_id, acc.sibling_availability]
+                .into_iter()
+                .flatten()
+                .any(|id| self.unavailable.contains(&id))
+        {
+            return Err(HapStatus::ServiceCommunicationFailure);
+        }
         if !ch.perms.iter().any(|p| p == "pr") {
             return Err(HapStatus::WriteOnlyCharacteristic);
         }
@@ -3184,7 +3274,7 @@ impl BridgeMapper {
     /// Addressing is by IID, so full and short UUID spellings are irrelevant here;
     /// any type comparison in this mapper runs on normalized short forms.
     pub fn supports_events(&self, aid: u64, iid: u64) -> Result<bool, HapStatus> {
-        let ch = self.characteristic(aid, iid)?;
+        let (_, _, ch) = self.characteristic(aid, iid)?;
         Ok(ch.perms.iter().any(|p| p == "ev"))
     }
 
@@ -3254,6 +3344,19 @@ impl BridgeMapper {
         schema: &SchemaName,
         payload: &Value,
     ) -> Vec<(u64, u64, Value)> {
+        if schema.as_str() == "availability@1" {
+            let available = match payload.get("status").and_then(Value::as_str) {
+                Some("down" | "offline" | "stale") => Some(false),
+                Some("up" | "online") => Some(true),
+                _ => payload.get("available").and_then(Value::as_bool),
+            };
+            match available {
+                Some(false) => { self.unavailable.insert(thing_id); }
+                Some(true) => { self.unavailable.remove(&thing_id); }
+                None => {}
+            }
+            return Vec::new();
+        }
         self.apply_wrath_payload(thing_id, schema, payload, false)
     }
 
@@ -3509,6 +3612,153 @@ mod tests {
             .expect("info characteristic")
     }
 
+    #[test]
+    fn canonical_thermostat_state_and_writes_take_precedence_over_legacy_fields() {
+        let tree = PathTree::new();
+        let id = tree.register(
+            Path::new("/rooms/hall/thermostat").unwrap(),
+            vec![schema("thermostat@1")],
+            vec![schema("thermostat@1")],
+        ).unwrap();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        mapper.apply_wrath_event(id, &schema("thermostat@1"), &json!({
+            "current_celsius": 20.5, "target_celsius": 22.0, "mode": "heat", "hvac_action": "idle",
+            "current_temp": 10, "target_temp": 11, "current_mode": 2, "target_mode": 3,
+            "heat_setpoint_celsius": 18.5, "cool_setpoint_celsius": 25.0,
+            "heating_threshold": 16.0, "cooling_threshold": 27.0,
+            "target_humidity_percent": 45.0,
+            "display_units": "fahrenheit"
+        }));
+        for (kind, expected) in [
+            (hap_uuid::CURRENT_TEMPERATURE, json!(20.5)),
+            (hap_uuid::TARGET_TEMPERATURE, json!(22.0)),
+            (hap_uuid::CURRENT_HEATING_COOLING_STATE, json!(0)),
+            (hap_uuid::TARGET_HEATING_COOLING_STATE, json!(1)),
+            (hap_uuid::TEMPERATURE_DISPLAY_UNITS, json!(1)),
+            (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, json!(18.5)),
+            (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, json!(25.0)),
+            (hap_uuid::TARGET_RELATIVE_HUMIDITY, json!(45.0)),
+        ] {
+            let (aid, iid) = mapper.find_characteristic(id, kind).unwrap();
+            assert_eq!(mapper.read_characteristic(aid, iid), Ok(expected), "{kind}");
+        }
+        for (kind, key) in [
+            (hap_uuid::TARGET_TEMPERATURE, "target_celsius"),
+            (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, "heat_setpoint_celsius"),
+            (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, "cool_setpoint_celsius"),
+            (hap_uuid::TARGET_RELATIVE_HUMIDITY, "target_humidity_percent"),
+        ] {
+            assert_eq!(write_payload(&mapper, id, kind, json!(23.0)), json!({key: 23.0}));
+        }
+        assert_eq!(
+            write_payload(&mapper, id, hap_uuid::TEMPERATURE_DISPLAY_UNITS, json!(0)),
+            json!({"display_units": "celsius"})
+        );
+        for (n, mode) in ["off", "heat", "cool", "auto"].iter().enumerate() {
+            let kind = hap_uuid::TARGET_HEATING_COOLING_STATE;
+            assert_eq!(write_payload(&mapper, id, kind, json!(n)), json!({"mode": mode}));
+        }
+        for (fact, expected) in [
+            (json!({"hvac_action": "heating"}), 1),
+            (json!({"hvac_action": "cooling"}), 2),
+            (json!({"heating": true}), 1),
+            (json!({"heating": false, "cooling": true}), 2),
+            (json!({"cooling": false}), 0),
+            (json!({"current_mode": 1}), 1),
+        ] {
+            assert_eq!(extract_thermo_current_mode(&fact), Some(json!(expected)));
+        }
+    }
+
+    #[test]
+    fn availability_blocks_only_device_reads_and_survives_topology_refreshes() {
+        let tree = PathTree::new();
+        let id = tree.register(
+            Path::new("/rooms/hall/light").unwrap(),
+            vec![schema("switch@1"), schema("availability@1")],
+            vec![],
+        ).unwrap();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        let (aid, on) = mapper.find_characteristic(id, hap_uuid::ON).unwrap();
+        let (_, name) = mapper.find_characteristic(id, hap_uuid::NAME).unwrap();
+        mapper.apply_wrath_event(id, &schema("switch@1"), &json!({"on": true}));
+        assert_eq!(mapper.read_characteristic(aid, on), Ok(json!(true)));
+        for (down, up) in [
+            (json!({"status": "down"}), json!({"status": "up"})),
+            (json!({"status": "offline"}), json!({"status": "online"})),
+            (json!({"status": "stale"}), json!({"available": true})),
+            (json!({"available": false}), json!({"status": "up"})),
+        ] {
+            mapper.apply_wrath_event(id, &schema("availability@1"), &down);
+            assert!(!mapper.sync_things(&tree.list()));
+            assert_eq!(mapper.read_characteristic(aid, on), Err(HapStatus::ServiceCommunicationFailure));
+            assert!(mapper.read_characteristic(aid, name).is_ok());
+            mapper.apply_wrath_event(id, &schema("availability@1"), &up);
+            assert_eq!(mapper.read_characteristic(aid, on), Ok(json!(true)));
+        }
+    }
+
+    #[test]
+    fn sibling_availability_follows_device_channels_across_refreshes() {
+        let tree = PathTree::new();
+        let register = |path, kind| {
+            tree.register(Path::new(path).unwrap(), vec![schema(kind)], vec![]).unwrap()
+        };
+        let source = register("/zigbee/plug/availability", "availability@1");
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        assert!(mapper.aid_for_thing(source).is_none());
+        let availability = schema("availability@1");
+        mapper.apply_wrath_event(source, &availability, &json!({"status": "down"}));
+        assert!(!mapper.sync_things(&tree.list()));
+
+        // The device can report reachability before its first capability appears.
+        let switch = register("/zigbee/plug/switch", "switch@1");
+        let temp = register("/zigbee/plug/temperature", "temperature@1");
+        let other = register("/zigbee/plug-2/switch", "switch@1");
+        mapper.sync_things(&tree.list());
+        let channels = [
+            mapper.find_characteristic(switch, hap_uuid::ON).unwrap(),
+            mapper.find_characteristic(temp, hap_uuid::CURRENT_TEMPERATURE).unwrap(),
+        ];
+        for (aid, iid) in channels {
+            assert_eq!(mapper.read_characteristic(aid, iid), Err(HapStatus::ServiceCommunicationFailure));
+        }
+        let (aid, iid) = mapper.find_characteristic(other, hap_uuid::ON).unwrap();
+        assert!(mapper.read_characteristic(aid, iid).is_ok());
+        mapper.apply_wrath_event(source, &availability, &json!({"status": "up"}));
+        for (aid, iid) in channels {
+            assert!(mapper.read_characteristic(aid, iid).is_ok());
+        }
+    }
+
+    #[test]
+    fn non_devices_do_not_consume_accessory_ids() {
+        let tree = PathTree::new();
+        for (path, kind) in [
+            ("/rooms/entry/battery", "battery@1"),
+            ("/rooms/hall/sensor/power", "battery@1"),
+            ("/rooms/entry/evening", "scene@1"),
+            ("/rooms/entry/sun", "sun@1"),
+            ("/rooms/entry/weather", "weather@1"),
+            ("/adapters/demo/status", "switch@1"),
+        ] {
+            tree.register(Path::new(path).unwrap(), vec![schema(kind)], vec![]).unwrap();
+        }
+        let sensor = tree.register(
+            Path::new("/rooms/hall/sensor").unwrap(),
+            vec![schema("contact@1"), schema("battery@1")],
+            vec![],
+        ).unwrap();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        assert_eq!(mapper.aid_for_thing(sensor), Some(MIN_BRIDGED_AID));
+        assert_eq!(mapper.accessories.len(), 2);
+        assert!(mapper.find_characteristic(sensor, hap_uuid::BATTERY_LEVEL).is_some());
+    }
+
     /// Apple Home shows the name the person sees in Wrath and plain maker, model and serial,
     /// never the path slug, a schema name or the internal id; a rename in Wrath changes the
     /// accessory database (so `c#` moves) without changing the accessory's AID.
@@ -3704,9 +3954,9 @@ mod tests {
             .unwrap();
         let battery_id = tree
             .register(
-                Path::new("/rooms/entry/sensor-battery").unwrap(),
-                vec![schema("battery@1")],
-                vec![],
+                Path::new("/rooms/entry/monitor").unwrap(),
+                vec![schema("battery@1"), schema("availability@1"), schema("name@1")],
+                vec![schema("identify@1")],
             )
             .unwrap();
 
@@ -4122,7 +4372,7 @@ mod tests {
         assert_eq!(encode_brightness(&json!("nope")), None);
         assert_eq!(
             encode_thermo_target_temp(&json!(100.0)),
-            Some(json!({ "target_temp": 38.0 }))
+            Some(json!({ "target_celsius": 38.0 }))
         );
         assert_eq!(encode_thermo_target_temp(&json!("nope")), None);
 
