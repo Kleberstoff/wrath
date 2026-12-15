@@ -229,7 +229,7 @@ impl RoutineAction {
                 }
             }
             ActionKind::Device | ActionKind::Wait => {
-                self.summary_in(crate::format::TempUnit::Celsius)
+                self.summary_in(crate::format::TempUnit::default())
             }
             ActionKind::Scene => {
                 if self.target.trim().is_empty() {
@@ -295,6 +295,10 @@ impl RoutineCondition {
 
     /// Plain-English label rendered in the sentence card and the proposal preview.
     pub fn label(&self) -> String {
+        self.label_in(Default::default())
+    }
+
+    pub fn label_in(&self, unit: crate::format::TempUnit) -> String {
         match self {
             Self::TimeWindow {
                 from_hour,
@@ -332,9 +336,10 @@ impl RoutineCondition {
                 ("home", Value::Bool(false)) => format!("{target} is away"),
                 ("celsius", Value::Object(obj)) => {
                     let threshold = obj.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+                    let threshold = crate::format::temp(threshold, unit);
                     match obj.get("op").and_then(Value::as_str) {
-                        Some("lt") => format!("{target} is below {threshold:.0}°C"),
-                        _ => format!("{target} is above {threshold:.0}°C"),
+                        Some("lt") => format!("{target} is below {threshold}"),
+                        _ => format!("{target} is above {threshold}"),
                     }
                 }
                 ("level", Value::Object(obj)) => {
@@ -360,9 +365,9 @@ impl RoutineCondition {
 
     /// The label as it reads inside a sentence: `it's dark`, but `Entry Front Lock is locked`
     /// keeps the device's name as it is.
-    pub fn clause(&self) -> String {
+    pub fn clause(&self, unit: crate::format::TempUnit) -> String {
         match self {
-            Self::DeviceState { field, .. } if field != "occupied" => self.label(),
+            Self::DeviceState { field, .. } if field != "occupied" => self.label_in(unit),
             _ => lowercase_first(&self.label()),
         }
     }
@@ -500,7 +505,7 @@ impl RoutineSpec {
 
     /// Short trigger clause for routine rows and summaries.
     pub fn trigger_summary(&self) -> String {
-        self.trigger_summary_in(crate::format::TempUnit::Celsius)
+        self.trigger_summary_in(crate::format::TempUnit::default())
     }
 
     /// [`Self::trigger_summary`] with temperatures in `unit`.
@@ -551,29 +556,25 @@ impl RoutineSpec {
 
     /// Short action clause for routine rows and summaries (the whole cascade, comma-joined).
     pub fn action_summary(&self) -> String {
-        self.action_summary_in(crate::format::TempUnit::Celsius)
+        self.action_summary_in(crate::format::TempUnit::default(), None)
     }
 
-    /// [`Self::action_summary`] with temperatures in `unit`.
-    pub fn action_summary_in(&self, unit: crate::format::TempUnit) -> String {
-        let mut parts: Vec<String> = self
-            .actions()
-            .iter()
-            .take(MAX_DESCRIBED_ACTIONS)
-            .enumerate()
-            .map(|(index, action)| {
-                let summary = action.summary_in(unit);
-                // "Turn on the porch light, then wait 5 min, then turn it off": one sentence.
-                if index == 0 {
-                    summary
-                } else {
-                    lowercase_first(&summary)
-                }
-            })
-            .collect();
-        let remaining = self.action_count().saturating_sub(MAX_DESCRIBED_ACTIONS);
-        if remaining > 0 {
-            parts.push(format!("{remaining} more"));
+    /// Group only consecutive identical commands to distinct devices in one room. The
+    /// editable steps and the full preview always retain their individual targets.
+    pub fn action_summary_in(&self, unit: crate::format::TempUnit, home: Option<&dyn crate::Home>) -> String {
+        let actions = self.actions();
+        let mut remaining = actions.as_slice();
+        let mut parts = Vec::new();
+        while let Some(first) = remaining.first() {
+            if parts.len() == MAX_DESCRIBED_ACTIONS {
+                let count = remaining.len();
+                parts.push(format!("{count} more {}", if count == 1 { "action" } else { "actions" }));
+                break;
+            }
+            let (summary, count) = group_actions(remaining, home, unit)
+                .unwrap_or_else(|| (first.summary_in(unit), 1));
+            parts.push(if parts.is_empty() { summary } else { lowercase_first(&summary) });
+            remaining = &remaining[count..];
         }
         parts.join(", then ")
     }
@@ -585,7 +586,7 @@ impl RoutineSpec {
 
     /// Complete natural-language preview sentence rendered inside the step builder.
     pub fn preview_sentence(&self) -> String {
-        self.preview_sentence_in(crate::format::TempUnit::Celsius)
+        self.preview_sentence_in(crate::format::TempUnit::default())
     }
 
     /// [`Self::preview_sentence`] with temperatures in `unit`.
@@ -623,7 +624,7 @@ impl RoutineSpec {
         let mut sentence = when;
         for condition in &self.conditions {
             sentence.push_str(", only if ");
-            sentence.push_str(&condition.clause());
+            sentence.push_str(&condition.clause(unit));
         }
         // "At sunset, turn on the porch light, then wait 5 min": "then" joins actions only.
         sentence.push_str(", ");
@@ -640,8 +641,8 @@ impl RoutineSpec {
 
     /// The name a routine gets when the person leaves the name blank (see
     /// [`crate::routine_name::routine_name`]).
-    pub fn suggested_name(&self) -> String {
-        crate::routine_name::routine_name(self)
+    pub fn suggested_name(&self, unit: crate::format::TempUnit) -> String {
+        crate::routine_name::routine_name(self, unit)
     }
 }
 
@@ -655,3 +656,81 @@ pub fn lowercase_first_word(sentence: &str) -> String {
     }
 }
 
+
+/// Look up the actual room, including explicit moves out of a suggested room. Never guess
+/// from a shared word in the names of the targets.
+fn group_actions(
+    actions: &[RoutineAction],
+    home: Option<&dyn crate::Home>,
+    unit: crate::format::TempUnit,
+) -> Option<(String, usize)> {
+    let first = actions.first()?;
+    if actions.len() < 2 || !first.kind.is_device() {
+        return None;
+    }
+    let room_of = |path: &str| {
+        if let Some(home) = home
+            && let Some(thing) = home.things().iter().find(|thing| thing.primary_path == path)
+        {
+            return crate::rooms::room_of(thing, home.layout());
+        }
+        crate::rooms::suggested_room(None, path)
+    };
+    let path = first.target_path.as_deref()?;
+    let room = room_of(path)?;
+    let mut seen = std::collections::BTreeSet::from([path]);
+    for action in &actions[1..] {
+        let Some(path) = action.target_path.as_deref() else { break };
+        if action.kind != first.kind || action.request != first.request
+            || action.turn_on != first.turn_on
+            || (first.turn_on && action.brightness_pct != first.brightness_pct)
+            || room_of(path).as_ref() != Some(&room) || !seen.insert(path)
+        {
+            break;
+        }
+    }
+    let count = seen.len();
+    if count < 2 {
+        return None;
+    }
+    let noun = match first.kind {
+        ActionKind::Light => "lights",
+        ActionKind::Lock => "locks",
+        ActionKind::Cover => "covers",
+        ActionKind::Device => match crate::names::device_family(&first.request.as_ref()?.schema) {
+            "switch" | "brightness" | "color" | "color_temp" => "lights",
+            "outlet" => "outlets",
+            "fan" => "fans",
+            "thermostat" => "thermostats",
+            _ => "devices",
+        },
+        _ => return None,
+    };
+    let mut grouped = first.clone();
+    grouped.target = format!("{count} {noun} in {room}");
+    Some((grouped.summary_in(unit), count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_room_actions_collapse_without_crossing_waits_rooms_or_repeated_targets() {
+        let off = |room: &str, n| {
+            let mut a = RoutineAction::at_path(ActionKind::Light, format!("Lamp {n}"), format!("/home/{room}/lamp-{n}"));
+            a.turn_on = false;
+            a
+        };
+        let mut spec = RoutineSpec::default();
+        let mut steps: Vec<_> = (1..=6).map(|n| off("outside", n)).collect();
+        spec.set_actions(steps.clone());
+        assert_eq!(spec.action_summary(), "Turn off 6 lights in Outside");
+        assert_eq!(spec.action_count(), 6);
+        steps.extend([RoutineAction::wait(60), off("hall", 1), off("hall", 1)]);
+        spec.set_actions(steps);
+        assert_eq!(spec.action_summary(), "Turn off 6 lights in Outside, then wait 1 min, then turn off Lamp 1, then 1 more action");
+        spec.set_actions(vec![off("hall", 1), off("outside", 2)]);
+        assert_eq!(spec.action_summary(), "Turn off Lamp 1, then turn off Lamp 2");
+    }
+}

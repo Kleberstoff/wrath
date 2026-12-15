@@ -323,10 +323,15 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
         .get("condition")
         .and_then(Value::as_u64)
         .and_then(|index| spec.as_ref()?.conditions.get(usize::try_from(index).ok()?).cloned())
-        .map(|condition| condition.clause());
+        .map(|condition| condition.clause(state.devices.unit));
     let waits = spec
         .as_ref()
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));
+    if ran && !waits && let Some(flow) = state.flows.iter_mut().find(|flow| flow.id == id) {
+        flow.last_run = Some(crate::state::LastRun::RanAt(state.clock_ms));
+        state.routine_ui.last_run = None;
+        return;
+    }
     let message = match unmet.as_deref() {
         // The hub has no reading to tell: never say the condition is false.
         Some(condition) if missing && !ran => format!(
@@ -402,17 +407,19 @@ pub fn apply_rename_response(state: &mut State, payload: &Value) -> Vec<Effect> 
 
 /// Builds a proposal from the parser's outcome against the current draft.
 pub fn proposal_from(
-    draft: &RoutineSpec,
+    state: &State,
     sentence: String,
     outcome: crate::nl_parser::ParseOutcome,
 ) -> RoutineProposal {
-    let candidate = overlay_parsed_routine(draft, &outcome.routine);
+    let draft = &state.routine_builder.spec;
+    let mut candidate = overlay_parsed_routine(draft, &outcome.routine);
+    crate::state::resolve_parsed_colours(state, &mut candidate);
     let parsed_actions = outcome.routine.actions.len();
     let understood = outcome.routine.trigger.is_some()
         || !outcome.routine.conditions.is_empty()
         || !outcome.routine.actions.is_empty();
     RoutineProposal {
-        items: diff_routine(draft, &candidate, &Default::default()),
+        items: diff_routine(draft, &candidate, state.devices.unit),
         candidate,
         unresolved: outcome.unresolved,
         questions: outcome.questions.into_iter().map(ProposalQuestion::from).collect(),
@@ -472,14 +479,14 @@ fn answer_into(state: &State, proposal: &mut RoutineProposal, question: usize, c
                 proposal.candidate = next;
                 proposal.parsed_actions += 1;
                 proposal.understood = true;
-                proposal.items = diff_routine(&draft, &proposal.candidate, &Default::default());
+                proposal.items = diff_routine(&draft, &proposal.candidate, state.devices.unit);
                 return;
             }
         };
         proposal.candidate = overlay_parsed_routine(&proposal.candidate, &parsed);
         proposal.understood = true;
     }
-    proposal.items = diff_routine(&draft, &proposal.candidate, &Default::default());
+    proposal.items = diff_routine(&draft, &proposal.candidate, state.devices.unit);
 }
 
 /// Why the proposal can't be applied yet, in words; `None` when Apply is available.

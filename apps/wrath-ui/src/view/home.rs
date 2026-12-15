@@ -138,6 +138,15 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         body = body.child(line);
     }
 
+    if s.selected_room.is_none() && s.thing_search.text.trim().is_empty()
+        && let Some(context) = overview(s)
+    {
+        body = body.child(
+            text(context).key("home-overview").font(k.ty.text_xsmall_medium)
+                .color(k.c.text_muted).w_full().wrap(),
+        );
+    }
+
     // While every device is in no room, one line leads to Settings > Rooms.
     if let Some(line) = crate::view::rooms::unplaced_notice(s, k) {
         body = body.child(line);
@@ -821,14 +830,42 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
                     })
             });
         return match (current, mode_label) {
-            (Some(c), Some(m)) => Some(format!("{m}, now {c:.1}°")),
-            (Some(c), None) => Some(format!("{c:.1}°")),
+            (Some(c), Some(m)) => Some(format!("{m}, now {}", crate::devices::format::temp(c, s.devices.unit))),
+            (Some(c), None) => Some(crate::devices::format::temp(c, s.devices.unit)),
             (None, Some(m)) => Some(m.to_owned()),
             (None, None) => Some("Standby".to_owned()),
         };
     }
     // Live energy and weather readings instead of a blank line under the title.
     energy_weather_readout(s, thing)
+}
+
+/// One quiet line of home-wide readings, in the home's time zone and display units.
+fn overview(s: &State) -> Option<String> {
+    let mut parts = Vec::new();
+    for thing in s.things.iter().filter(|thing| wrath_routines::names::home_context(thing)) {
+        if let Some(sun) = s.latest_value(&thing.primary_path, "sun@1") {
+            match sun.get("today").and_then(Value::as_str) {
+                Some("no_sunrise") => parts.push("No sunrise today".to_owned()),
+                Some("no_sunset") => parts.push("No sunset today".to_owned()),
+                _ => {
+                    let before = parts.len();
+                    for (key, label) in [("next_rising", "Sunrise"), ("next_setting", "Sunset")] {
+                        if let Some(at) = sun.get(key).and_then(Value::as_str)
+                            .and_then(crate::approval_words::timestamp_ms)
+                        {
+                            parts.push(format!("{label} {}", s.clock_at_home_ms(at)));
+                        }
+                    }
+                    if parts.len() == before && let Some(up) = sun.get("above_horizon").and_then(Value::as_bool) {
+                        parts.push(if up { "Daylight" } else { "After sunset" }.to_owned());
+                    }
+                }
+            }
+        }
+        parts.extend(energy_weather_parts(s, thing));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// Live `power@1`, `energy@1` and `weather@1` readings as plain-text parts, power first.
@@ -858,8 +895,8 @@ fn energy_weather_parts(s: &State, thing: &ThingRecord) -> Vec<String> {
     if emits("weather@1")
         && let Some(val) = s.latest_value(path, "weather@1")
     {
-        if let Some(c) = val.get("temperature_c").and_then(Value::as_f64) {
-            parts.push(format!("{c:.1}°"));
+        if let Some(c) = val.get("temperature_c").or_else(|| val.get("temperature_celsius")).and_then(Value::as_f64) {
+            parts.push(crate::devices::format::temp(c, s.devices.unit));
         }
         if let Some(condition) = val
             .get("condition")
@@ -869,8 +906,8 @@ fn energy_weather_parts(s: &State, thing: &ThingRecord) -> Vec<String> {
         {
             parts.push(title_case_word(condition));
         }
-        if let Some(h) = val.get("humidity_pct").and_then(Value::as_f64) {
-            parts.push(format!("{h:.0}%"));
+        if let Some(h) = val.get("humidity_pct").or_else(|| val.get("humidity_percent")).and_then(Value::as_f64) {
+            parts.push(format!("{h:.0}% humidity"));
         }
     }
 
@@ -1018,7 +1055,7 @@ fn project_consumer_control(
             .latest_value(path, "thermostat@1")
             .and_then(|v| v.get("target_celsius").or_else(|| v.get("target_temp")))
             .and_then(Value::as_f64);
-        return thermostat_pill(k, dark, path, name, target);
+        return thermostat_pill(k, dark, path, name, target, s.devices.unit);
     }
 
     // 7. Read-only sensors: crisp tabular readout.
@@ -1030,7 +1067,7 @@ fn project_consumer_control(
             .and_then(|v| v.get("celsius"))
             .and_then(Value::as_f64)
     {
-        parts.push(format!("{c:.1}°"));
+        parts.push(crate::devices::format::temp(c, s.devices.unit));
     }
     if !weather_supplies(s, thing, "humidity_pct")
         && emits("humidity@1")
@@ -1070,7 +1107,7 @@ fn project_consumer_control(
         let fallback = thing
             .schemas_emitted
             .first()
-            .and_then(|sc| s.latest_value(path, sc).map(|v| summarize_payload(sc, v)))
+            .and_then(|sc| s.latest_value(path, sc).map(|v| summarize_payload(sc, v, s.devices.unit)))
             .unwrap_or_else(|| NO_DATA.to_owned());
         parts.push(fallback);
     }
@@ -1434,6 +1471,28 @@ fn cover_state_and_position<'a>(s: &'a State, path: &str) -> (Option<&'a str>, O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sun_and_forecast_are_home_context_and_still_available_to_routines() {
+        let mut s = State { utc_offset_minutes: 60, home_zone: None, ..State::default() };
+        let mut weather = s.things.iter().find(|t| t.primary_path == "/astronomy/sun").unwrap().clone();
+        assert!(!crate::state::is_home_thing(&weather));
+        s.values.insert((weather.primary_path.clone(), "sun@1".into()), serde_json::json!({
+            "next_rising": "2026-12-04T06:30:00Z", "next_setting": "2026-12-04T16:00:00Z"
+        }));
+        weather.primary_path = "/weather/forecast".into();
+        weather.schemas_emitted = vec!["weather@1".into()];
+        assert!(!crate::state::is_home_thing(&weather));
+        s.values.insert((weather.primary_path.clone(), "weather@1".into()), serde_json::json!({
+            "temperature_c": 20.2, "condition": "cloudy"
+        }));
+        s.things.push(weather);
+        assert_eq!(overview(&s).as_deref(), Some("Sunrise 7:30 AM, Sunset 5:00 PM, 68°F, Cloudy"));
+        let source = crate::routine_choices::condition_sources(&s).into_iter()
+            .find(|src| src.path == "/weather/forecast").unwrap();
+        let condition = wrath_routines::wire::condition_value(&source.states[0]).unwrap();
+        assert_eq!(condition["predicate"]["pointer"], "temperature_c");
+    }
 
     /// `Confirm unlock`: the first word capitalised, the rest as in a sentence.
     fn sentence_case(label: &str) -> bool {
