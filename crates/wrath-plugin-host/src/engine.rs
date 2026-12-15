@@ -18,7 +18,8 @@
 //! - **Polling** round-robin, `polls_per_tick` devices a tick; identical requests in one tick
 //!   (channels of one device, locks behind one bridge) sent once; a tick ends after two
 //!   timeouts and the skipped devices go first next time.
-//! - **Retries**: a device that misses is skipped for `2^misses` ticks (60 s at most), and
+//! - **Retries**: the delay doubles from two ticks. Its cap is eight ticks, raised to at
+//!   least a minute for fast polls and limited to 30 minutes for slow polls (one tick minimum).
 //!   `availability@1` says `down` after `stale_after` misses and `up` at the next answer.
 //! - **Dedup**: a fact is published only when it changed; `color` and `color_temp` are one mode,
 //!   so leaving white for the same colour publishes the colour again.
@@ -78,8 +79,9 @@ pub const CONFIRM_READS: usize = 2;
 pub const SETTLE_READS: u32 = 10;
 /// Successful polls an unconfirmed write's causal link waits for before expiring.
 const UNCONFIRMED_CAUSE_READS: u32 = 3;
-/// The longest a missing device is skipped.
-pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Upper bound on the retry delay, rounded down to whole ticks with a minimum of one.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const MIN_BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// How long a broadcast collects replies.
 pub const DISCOVERY_WAIT: Duration = Duration::from_millis(2_000);
 /// The store key the engine remembers devices under.
@@ -764,10 +766,13 @@ impl EngineCore {
             .collect();
         let deferred: Vec<String> = self.front.drain(..).collect();
         for slug in settling.into_iter().chain(deferred) {
-            if !self.devices.contains_key(&slug) || chosen.contains(&slug) {
+            let Some(entry) = self.devices.get(&slug) else {
+                continue;
+            };
+            if chosen.contains(&slug) {
                 continue;
             }
-            if chosen.len() < budget {
+            if entry.skip_until <= self.tick && chosen.len() < budget {
                 chosen.push(slug);
             } else if !leftover.contains(&slug) {
                 leftover.push_back(slug);
@@ -1347,7 +1352,10 @@ impl EngineCore {
     }
 
     fn max_backoff_ticks(&self) -> u64 {
-        (MAX_BACKOFF.as_secs() / u64::from(self.derived.poll.every_secs)).max(1)
+        let interval = u64::from(self.derived.poll.every_secs);
+        let minute = MIN_BACKOFF_CAP.as_secs().div_ceil(interval);
+        let longest = (MAX_BACKOFF.as_secs() / interval).max(1);
+        8_u64.clamp(minute, longest)
     }
 
     fn missed(&mut self, slug: &str) -> Vec<EngineEvent> {
@@ -1358,10 +1366,16 @@ impl EngineCore {
             return Vec::new();
         };
         entry.misses = entry.misses.saturating_add(1);
-        let backoff = 1u64
-            .checked_shl(entry.misses.min(32))
-            .unwrap_or(u64::MAX)
-            .min(cap);
+        let backoff = 1u64.checked_shl(entry.misses).unwrap_or(cap).min(cap);
+        if entry.misses >= 2 {
+            tracing::warn!(
+                plugin = %self.derived.id,
+                device = %slug,
+                misses = entry.misses,
+                retry_ticks = backoff,
+                "Device poll failed repeatedly"
+            );
+        }
         entry.skip_until = tick.saturating_add(backoff);
         if let Some(settle) = &mut entry.settle {
             settle.reads_left = settle.reads_left.saturating_sub(1);

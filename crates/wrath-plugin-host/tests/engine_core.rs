@@ -251,6 +251,44 @@ async fn a_new_address_is_followed_not_mounted_twice() {
 }
 
 #[tokio::test]
+async fn consecutive_failures_back_off_even_when_deferred() {
+    let (lab, script) = wiz_lab();
+    lab.lock().remove("192.168.1.11");
+    for (interval, expected) in [
+        (1, &[0, 2, 6, 14, 30, 62, 122][..]),
+        (5, &[0, 2, 6, 14, 26]),
+        (180, &[0, 2, 6, 14, 22]),
+        (300, &[0, 2, 6, 12, 18]),
+        (3600, &[0, 1, 2, 3]),
+    ] {
+        let mut derived = derive_local("wiz", &[]);
+        derived.poll.every_secs = interval;
+        derived.discovery.every_secs = 86_400;
+        let mut engine = core(
+            derived,
+            Arc::new(WizCodec::default()),
+            &MemoryKv::new(),
+            vec![],
+        );
+        tick(&mut engine, script.as_ref()).await;
+
+        let mut attempts = Vec::new();
+        for i in 0..=*expected.last().unwrap() {
+            if let TickPlan::Poll(jobs) = engine.plan_tick() {
+                attempts.push(i);
+                for job in &jobs {
+                    engine.apply_poll(job, Err(TransportError::Timeout));
+                }
+                if i == 2 {
+                    engine.defer(&jobs);
+                }
+            }
+        }
+        assert_eq!(attempts, expected, "poll interval: {interval}s");
+    }
+}
+
+#[tokio::test]
 async fn a_silent_device_is_skipped_then_down_after_stale_after_misses_then_up_once() {
     let (lab, script) = wiz_lab();
     let (mut engine, _) = wiz_core(&MemoryKv::new());
@@ -450,6 +488,18 @@ async fn a_cover_that_starts_opening_is_confirmed_and_followed_until_it_settles(
             "a8032ab1-cover0",
             &json!({"state": "opening", "position": 0.0})
         )]
+    );
+
+    // A lost follow-up must back off even while the cover is moving.
+    let TickPlan::Poll(jobs) = engine.plan_tick() else {
+        panic!("expected a settling poll")
+    };
+    for job in jobs {
+        engine.apply_poll(&job, Err(TransportError::Timeout));
+    }
+    assert!(
+        matches!(engine.plan_tick(), TickPlan::Idle),
+        "settling bypassed backoff"
     );
 
     lab.lock().settle();
