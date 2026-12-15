@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use wrath_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
-    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, Schema,
+    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, Schema,
     SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use wrath_server::ServerAdapter;
@@ -206,6 +206,7 @@ impl Home {
         command
             .env_remove("WRATH_URL")
             .env_remove("WRATH_TOKEN")
+            .env_remove("WRATH_ROOT_TOKEN")
             .env_remove("WRATH_CONFIG")
             .env("HOME", &self.scratch.0)
             .current_dir(&self.scratch.0)
@@ -381,6 +382,83 @@ async fn a_refused_or_unanswered_change_is_never_done_and_never_exits_0() {
 }
 
 #[tokio::test]
+async fn garage_control_only_offers_devices_that_can_do_it() {
+    let home = start_home().await;
+    let owner = PrincipalId::new(OWNER).unwrap();
+    for family in ["cover@1", "occupancy@1", "brightness@1"] {
+        home.bus.schemas().register(Schema::new(schema(family), json!({}))).unwrap();
+    }
+    let mount = |name: &str, family: &str| {
+        let path = p(&format!("/home/garage/{name}"));
+        let commands = if family == "occupancy@1" { vec![] } else { vec![schema(family)] };
+        home.bus.paths().register_owned(path, vec![schema(family)], commands, owner.clone()).unwrap()
+    };
+    mount("garage-occupancy", "occupancy@1");
+    mount("garage-overheads", "brightness@1");
+    let door = mount("garage-door", "cover@1");
+    let confirm = run(home.wrath(), &["close", "Garage"]).await;
+    assert!(text(&confirm.stderr).contains("--yes"), "{}", text(&confirm.stderr));
+    let sent = json_of(&run(home.wrath(), &["--json", "close", "Garage", "--yes"]).await);
+    assert_eq!(sent["device"]["id"], json!(door.id), "{sent}");
+
+    mount("second-door", "cover@1");
+    let both = run(home.wrath(), &["close", "Garage", "--yes"]).await;
+    assert_eq!(both.status.code(), Some(2));
+    let said = text(&both.stderr);
+    assert!(said.contains("Garage/Garage Door") && said.contains("Garage/Second Door"), "{said}");
+    for other in ["Overheads", "Occupancy", "Heater"] {
+        assert!(!said.contains(other), "{said}");
+    }
+    let none = run(home.wrath(), &["lock", "Garage", "--yes"]).await;
+    assert_eq!(none.status.code(), Some(1));
+    assert!(text(&none.stderr).contains("None of the matching devices can be locked"));
+    let exact = run(home.wrath(), &["close", "Garage/Garage Overheads", "--yes"]).await;
+    assert!(text(&exact.stderr).contains("Garage Overheads can't close"));
+}
+
+#[tokio::test]
+async fn device_list_and_help_explain_confirmation_before_a_change() {
+    let home = start_home().await;
+    let cover = schema("cover@1");
+    home.bus.schemas().register(
+        Schema::new(cover.clone(), json!({})).with_safety(SafetyClass::Critical),
+    ).unwrap();
+    for path in ["/home/garage/garage-door", "/home/hall/blinds"] {
+        let id = home.bus.paths().register_owned(
+            p(path), vec![cover.clone()], vec![cover.clone()], PrincipalId::new(OWNER).unwrap(),
+        ).unwrap();
+        for action in [BusAction::Receive, BusAction::Request] {
+            home.bus.grants().add_grant(Grant::new(
+                PrincipalId::root(), action, GrantTarget::Thing(id), SchemaPattern::Any,
+                GrantEffect::Allow, PrincipalId::root(),
+            )).unwrap();
+        }
+    }
+    let heater = home.bus.paths().resolve(&p("/home/garage/heater")).unwrap();
+    home.bus.protect_load(heater, true).unwrap();
+    let list = json_of(&run(home.wrath(), &["devices", "--json"]).await);
+    let devices = list["devices"].as_array().unwrap();
+    for (name, expected) in [
+        ("Garage Door", true), ("Front Door", true), ("Blinds", true),
+        ("Ceiling Lamp", false), ("Heater", true),
+    ] {
+        let row = devices.iter().find(|d| d["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}: {devices:?}"));
+        assert_eq!(row["requires_confirmation"], expected, "{name}");
+    }
+    for args in [["off", "Heater"], ["open", "Blinds"]] {
+        let change = run(home.wrath(), &args).await;
+        assert!(text(&change.stderr).contains("--yes"), "{}", text(&change.stderr));
+    }
+    for verb in ["open", "close", "lock", "unlock"] {
+        let help = text(&run(home.bare(), &[verb, "--help"]).await.stdout);
+        for word in ["--yes", "lock", "door", "cover", "valve", "protected load"] {
+            assert!(help.contains(word), "{help}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_and_unknown_names_and_every_failure_have_their_exit_code() {
     let home = start_home().await;
 
@@ -454,6 +532,32 @@ async fn zero_flags_find_the_hubs_address_and_token_like_wrathd_does() {
     let said = text(&human.stdout);
     assert!(said.contains("Hub           Wrath"), "{said}");
     assert!(said.contains("5 devices in 5 rooms"), "{said}");
+}
+
+#[tokio::test]
+async fn sibling_environment_supplies_a_local_token_after_flags_and_process_variables() {
+    let home = start_home().await;
+    let dir = home.scratch.0.join(".config/wrath");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!("[daemon]\nbind_addr = \"{}\"\ndata_dir = \"data\"\n", home.addr);
+    std::fs::write(dir.join("wrath.toml"), &config).unwrap();
+    let file = dir.join("wrath.env");
+    std::fs::write(&file, format!("export WRATH_ROOT_TOKEN='{}'\n", home.root_token)).unwrap();
+    let listed = run(home.bare(), &["devices"]).await;
+    assert!(listed.status.success());
+    assert!(!text(&listed.stderr).contains(&home.root_token));
+    std::fs::write(dir.join("wrath.toml"), format!("{config}root_token = \"${{WRATH_ROOT_TOKEN}}\"\n")).unwrap();
+    assert!(run(home.bare(), &["devices"]).await.status.success());
+
+    std::fs::write(&file, "WRATH_TOKEN=wrong\nWRATH_ROOT_TOKEN=wrong\n").unwrap();
+    for key in ["WRATH_TOKEN", "WRATH_ROOT_TOKEN"] {
+        let mut command = home.bare();
+        command.env(key, &home.root_token);
+        assert!(run(command, &["devices"]).await.status.success(), "{key}");
+    }
+    let mut command = home.bare();
+    command.env("WRATH_TOKEN", "wrong").env("WRATH_ROOT_TOKEN", "wrong");
+    assert!(run(command, &["--token", &home.root_token, "devices"]).await.status.success());
 }
 
 #[tokio::test]

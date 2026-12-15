@@ -12,6 +12,7 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use wrath_client::{ClientError, SseMessage, WrathClient};
 use wrath_core::compute_request_payload_hash;
+use wrath_core::safety::HazardClass;
 use wrath_protocol::answer::{device_answer_words, effective_kind, Refusal, RefusalWords, SlowChange};
 use wrath_protocol::deadlines;
 use wrath_routines::format::{temp, temp_number, TempUnit};
@@ -65,24 +66,10 @@ impl Hub {
             .map_err(|e| self.problem(&e))
     }
 
-    async fn accepted(&self, device: &Device) -> Result<Vec<String>, Problem> {
-        let paths = self
-            .client
-            .list_paths()
-            .await
-            .map_err(|e| self.problem(&e))?;
-        Ok(paths
-            .paths
-            .into_iter()
-            .find(|record| record.thing_id.id == device.id)
-            .map(|record| {
-                record
-                    .schemas_accepted
-                    .iter()
-                    .map(|s| s.as_str().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default())
+    /// Read names and confirmation rules from the same hub snapshot.
+    async fn inventory(&self) -> Result<(Vec<Device>, BTreeMap<uuid::Uuid, HazardClass>), Problem> {
+        let list = self.client.device_policies().await.map_err(|e| self.problem(&e))?;
+        Ok((list.devices, list.policies.into_iter().map(|p| (p.id, p.hazard)).collect()))
     }
 }
 
@@ -107,12 +94,11 @@ fn quoted_list(labels: &[String]) -> String {
 }
 
 /// Resolves the device a person named, or explains which ones they might mean.
-fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
-    let query = words.join(" ");
-    if find::normalize(&query).is_empty() {
+fn pick_device<'a>(found: Found<'a, Device>, query: &str, verb: &str) -> Result<&'a Device, Problem> {
+    if find::normalize(query).is_empty() {
         return Err(crate::rooms::empty_name("device", "Kitchen/Lamp"));
     }
-    match find::find_device(devices, &query) {
+    match found {
         Found::One(device) => Ok(device),
         Found::Many(list) => {
             let labels: Vec<String> = find::telling_labels(&list);
@@ -334,7 +320,11 @@ fn device_summary(device: &Device, unit: TempUnit) -> String {
 }
 
 pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Done {
-    let mut devices = hub.devices().await?;
+    let (mut devices, hazards) = if hub.json {
+        hub.inventory().await?
+    } else {
+        (hub.devices().await?, BTreeMap::new())
+    };
     let mut room_name: Option<String> = None;
     if let Some(room) = &args.room {
         if find::normalize(room) == find::normalize(crate::rooms::NO_ROOM) {
@@ -356,7 +346,17 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
         }
     }
     if hub.json {
-        return json_out(out, &json!({ "devices": devices }));
+        #[derive(serde::Serialize)]
+        struct ListedDevice<'a> {
+            #[serde(flatten)]
+            device: &'a Device,
+            requires_confirmation: bool,
+        }
+        let rows: Vec<_> = devices.iter().map(|device| ListedDevice {
+            device,
+            requires_confirmation: needs_confirmation(device, hazards.get(&device.id)),
+        }).collect();
+        return json_out(out, &json!({ "devices": rows }));
     }
     if devices.is_empty() {
         return print(out, &no_devices_message(room_name.as_deref()));
@@ -660,7 +660,7 @@ fn lower_first(text: &str) -> String {
     }
 }
 
-/// How `wrath` confirms a change to a lock, garage door or the alarm before it sends it, as
+/// How `wrath` confirms a critical or protected change before it sends it, as
 /// the app does (`docs/security.md`): it asks the person at the terminal, and a script says
 /// `--yes`.
 pub struct Confirm<'a> {
@@ -670,21 +670,43 @@ pub struct Confirm<'a> {
     pub interactive: bool,
 }
 
-/// Whether a change to `device` is one `wrath` confirms before sending: a lock, a garage door
-/// or the alarm.
-fn needs_confirmation(device: &Device) -> bool {
+/// Always confirm locks, garage doors and alarms, even on hubs without hazard metadata.
+fn needs_confirmation(device: &Device, hazard: Option<&HazardClass>) -> bool {
     matches!(device.kind, DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Alarm)
+        || matches!(hazard, Some(HazardClass::Critical | HazardClass::ProtectedLoad))
 }
 
 async fn run_action<W: Write, E: Write>(
     hub: &Hub,
-    device: &Device,
+    (words, verb): (&[String], &str),
     action: Action,
     wait: &crate::cli::WaitArgs,
     confirm: &mut Confirm<'_>,
     out: &mut W,
     err: &mut E,
 ) -> Done {
+    let (devices, hazards) = hub.inventory().await?;
+    // The hub can omit a command preview while busy. Use the mounted schemas for
+    // capability, keyed by identity so a replacement never inherits an old match.
+    let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?;
+    let accepted: BTreeMap<_, _> = paths.paths.into_iter()
+        .map(|record| (record.thing_id.id, record.schemas_accepted))
+        .collect();
+    let schemas = |device: &Device| -> Vec<String> {
+        accepted.get(&device.id).into_iter()
+            .flatten()
+            .map(ToString::to_string)
+            .collect()
+    };
+    let device = if words.is_empty() && matches!(action, Action::Arm(_) | Action::Disarm) {
+        alarm(&devices, verb)?
+    } else {
+        let query = words.join(" ");
+        let found = find::find_device(&devices, &query)
+            .for_action(&action, schemas)
+            .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
+        pick_device(found, &query, verb)?
+    };
     // A lock, door or the alarm may wait for approval and then for the device to confirm it.
     let deadline_ms = wait
         .wait
@@ -692,12 +714,15 @@ async fn run_action<W: Write, E: Write>(
     // A change to a lock, garage door, cover, valve or the alarm is always sent, never
     // skipped on the state the hub holds: that state is stale while an earlier change is still
     // on its way, and the device has the last word (`docs/security.md`).
-    let accepted = hub.accepted(device).await?;
+    let accepted = schemas(device);
     let done_words = control::done_words(&action);
     let asked = action.clone();
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
-    if !matches!(asked, Action::Identify { .. }) && needs_confirmation(device) && !wait.yes {
+    if !matches!(asked, Action::Identify { .. })
+        && needs_confirmation(device, hazards.get(&device.id))
+        && !wait.yes
+    {
         if !confirm.interactive {
             return Err(Problem::usage(
                 "confirm_change",
@@ -859,9 +884,7 @@ pub async fn control<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let devices = hub.devices().await?;
-    let device = pick_device(&devices, &args.device, verb)?;
-    run_action(hub, device, action, &args.wait, confirm, out, err).await
+    run_action(hub, (&args.device, verb), action, &args.wait, confirm, out, err).await
 }
 
 /// Asks a physical device to blink, flash or beep so a person can find it.
@@ -873,10 +896,8 @@ pub async fn identify<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let devices = hub.devices().await?;
-    let chosen = pick_device(&devices, device, "devices identify")?;
     let wait = crate::cli::WaitArgs { wait: None, yes: true };
-    run_action(hub, chosen, Action::Identify { seconds }, &wait, confirm, out, err).await
+    run_action(hub, (device, "devices identify"), Action::Identify { seconds }, &wait, confirm, out, err).await
 }
 
 /// The settings `wrath set` knows, for messages.
@@ -976,15 +997,10 @@ pub async fn set<W: Write, E: Write>(
     }
     let (device_words, tail) = args.words.split_at(n - 2);
     let action = set_action(&tail[0], &tail[1], &device_words.join(" "))?;
-    let devices = hub.devices().await?;
-    let device = pick_device(&devices, device_words, "set")?;
-    run_action(hub, device, action, &args.wait, confirm, out, err).await
+    run_action(hub, (device_words, "set"), action, &args.wait, confirm, out, err).await
 }
 
-fn alarm<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
-    if !words.is_empty() {
-        return pick_device(devices, words, verb);
-    }
+fn alarm<'a>(devices: &'a [Device], verb: &str) -> Result<&'a Device, Problem> {
     let alarms: Vec<&Device> = devices.iter().filter(|d| d.kind == DeviceKind::Alarm).collect();
     match alarms.as_slice() {
         [one] => Ok(one),
@@ -1019,10 +1035,8 @@ pub async fn arm<W: Write, E: Write>(
         CliArmMode::Away => ArmMode::Away,
         CliArmMode::Night => ArmMode::Night,
     };
-    let devices = hub.devices().await?;
     let verb = format!("arm {}", mode.word());
-    let device = alarm(&devices, &args.device, &verb)?;
-    run_action(hub, device, Action::Arm(mode), &args.wait, confirm, out, err).await
+    run_action(hub, (&args.device, &verb), Action::Arm(mode), &args.wait, confirm, out, err).await
 }
 
 pub async fn disarm<W: Write, E: Write>(
@@ -1032,9 +1046,7 @@ pub async fn disarm<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let devices = hub.devices().await?;
-    let device = alarm(&devices, &args.device, "disarm")?;
-    run_action(hub, device, Action::Disarm, &args.wait, confirm, out, err).await
+    run_action(hub, (&args.device, "disarm"), Action::Disarm, &args.wait, confirm, out, err).await
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2580,12 +2592,12 @@ mod tests {
     #[test]
     fn a_name_two_devices_share_is_ambiguous_and_both_are_listed() {
         let devices = vec![lamp("/helpers/lamp", None), lamp("/home/kitchen/lamp", Some("Kitchen"))];
-        let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
+        let problem = pick_device(find::find_device(&devices, "lamp"), "lamp", "on").expect_err("ambiguous");
         let said = format!("{problem:?}");
         assert!(said.contains("ambiguous_device"), "{said}");
         // "Lamp" would name both again, so the lamp in no room is offered by its path.
         assert!(said.contains("could be /helpers/lamp, Kitchen/Lamp"), "{said}");
-        let found = pick_device(&devices, &["Kitchen/Lamp".to_string()], "on").expect("one");
+        let found = pick_device(find::find_device(&devices, "Kitchen/Lamp"), "Kitchen/Lamp", "on").expect("one");
         assert_eq!(found.path.as_str(), "/home/kitchen/lamp");
     }
 
@@ -2598,7 +2610,7 @@ mod tests {
         let mut slashed = lamp("/helpers/room-name", None);
         slashed.name = "Room/Name".to_owned();
         let devices = vec![in_room, slashed];
-        let problem = pick_device(&devices, &["Room/Name".to_string()], "off").expect_err("ambiguous");
+        let problem = pick_device(find::find_device(&devices, "Room/Name"), "Room/Name", "off").expect_err("ambiguous");
         let said = problem.message;
         assert!(!said.contains("devices called Name, all in Room"), "{said}");
         assert!(said.contains("Name in Room (/helpers/counter)"), "{said}");
@@ -2611,7 +2623,7 @@ mod tests {
     #[test]
     fn two_devices_with_one_name_in_no_room_are_told_apart_by_path_with_how() {
         let devices = vec![lamp("/helpers/hallway", None), lamp("/shelly/hallway/switch/0", None)];
-        let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
+        let problem = pick_device(find::find_device(&devices, "lamp"), "lamp", "on").expect_err("ambiguous");
         let said = format!("{problem:?}");
         assert!(said.contains("/helpers/hallway, /shelly/hallway/switch/0"), "{said}");
         assert!(said.contains("in no room"), "{said}");
@@ -2727,12 +2739,12 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_garage_door_or_alarm_change_is_confirmed_first_and_nothing_else_is() {
-        assert!(needs_confirmation(&protected("lock", "Front Door", json!({}))));
-        assert!(needs_confirmation(&protected("garage_door", "Garage", json!({}))));
-        assert!(needs_confirmation(&protected("alarm", "Alarm", json!({}))));
-        assert!(!needs_confirmation(&protected("cover", "Blinds", json!({}))));
-        assert!(!needs_confirmation(&lamp("/home/lamp", None)));
+    fn locks_garage_doors_and_alarms_are_confirmed_even_without_a_policy() {
+        assert!(needs_confirmation(&protected("lock", "Front Door", json!({})), None));
+        assert!(needs_confirmation(&protected("garage_door", "Garage", json!({})), None));
+        assert!(needs_confirmation(&protected("alarm", "Alarm", json!({})), None));
+        assert!(!needs_confirmation(&protected("cover", "Blinds", json!({})), None));
+        assert!(!needs_confirmation(&lamp("/home/lamp", None), None));
     }
 
     #[test]
