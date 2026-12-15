@@ -1107,10 +1107,12 @@ transport = "mqtt"
 topic = "meter/telegram"
 ```
 
-The reader must publish one complete raw telegram per message, from `/` through `!` and the
-four checksum digits. Wrath skips status messages and fragments and checks the CRC before
-using any reading. The meter uses the broker's port, sign-in and TLS settings with its own
-client ID. Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
+Wrath reads both plaintext DSMR (one complete telegram per message) and packed, compressed
+DSMR from Tibber Pulse firmware 1.0.8 on the same topic. It skips status messages and checks
+each telegram's CRC. After a reconnect, packed readings resume at the next zlib header.
+
+The meter uses the broker's port, sign-in and TLS settings with its own client ID.
+Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
 the certificate must cover that IP address because Wrath connects to the checked IP.
 
 For both connections, import and export use the billing totals `1-0:1.8.0` and `1-0:2.8.0`
@@ -1162,7 +1164,8 @@ prices. It reads what other integrations report and talks to no device.
 **You need:** at least one integration that reports power or energy, and your electricity
 prices.
 
-**Devices that appear:** daily totals of energy bought, sold, produced and used, with cost.
+**Devices that appear:** Energy shows today's totals for electricity bought, produced and
+sold, with net cost and the import price at the latest reading.
 
 ```toml
 [energy]
@@ -1183,6 +1186,7 @@ role = "solar"
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `owned_prefix` | `"/energy"` | The summary appears at `/energy/summary` by default. An explicit prefix keeps your existing path. |
 | `currency` | `"USD"` | Your currency code. |
 | `utc_offset_minutes` | the home's time zone | A fixed offset in minutes. Leave it out to follow `[daemon] time_zone`, including daylight saving. |
 | `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold when no dated price applies. |
