@@ -277,3 +277,59 @@ fn the_public_configuration_builds() {
         .with_zone(ZoneConfig::new("living", vec![LightConfig::new(LAMP_A)]));
     assert!(config.validate().is_ok());
 }
+
+#[tokio::test]
+async fn scoped_rooms_follow_a_non_ascii_room_and_late_mounts() {
+    use wrath_adapter_sdk::layout::{HomeLayout, LAYOUT_PATH, LAYOUT_SCHEMA};
+    use wrath_adapter_sdk::wrath_core::{Schema, SchemaName};
+    use wrath_routines::rooms::{assign_room, create_room};
+    let harness = TestHarness::new();
+    let layout = SchemaName::parse(LAYOUT_SCHEMA).unwrap();
+    let path = LAYOUT_PATH;
+    harness
+        .register_schema(Schema::new(layout.clone(), json!({})).with_retained(true))
+        .unwrap();
+    harness
+        .register_thing(path, vec![layout.clone()], vec![])
+        .unwrap();
+    let mut home = HomeLayout::default();
+    let room = create_room(&mut home, &[], "Gästrum").unwrap();
+    for lamp in [LAMP_A, "/late/lamp"] {
+        assign_room(&mut home, &[], lamp, Some(&room.id)).unwrap();
+    }
+    harness.emit(path, layout.clone(), json!(home)).unwrap();
+    let (app, first, owner) = common::stub_lights("first", "/lights", &[LAMP_A, LAMP_B]).unwrap();
+    harness.mount_app(app).await.unwrap();
+    common::emit_sun(&harness, "/astronomy/sun", 6.0, true).unwrap();
+    for lamp in [LAMP_A, LAMP_B] {
+        common::light_fact(&harness, &owner, lamp, switch(), json!({"on":true})).unwrap();
+    }
+    let zone = serde_json::from_value(json!({"name":"living","rooms":["Gästrum"]})).unwrap();
+    let config = AdaptiveLightingConfig::new("/adaptive").with_zone(zone);
+    harness
+        .mount_app(wrath_adapter_adaptive_lighting::build_adapter(config).unwrap())
+        .await
+        .unwrap();
+    first.wait_for(LAMP_A, "brightness@1", 1).await;
+    let (app, late, owner) = common::stub_lights("late", "/late", &["/late/lamp"]).unwrap();
+    harness.mount_app(app).await.unwrap();
+    common::light_fact(&harness, &owner, "/late/lamp", switch(), json!({"on":true})).unwrap();
+    late.wait_for("/late/lamp", "color_temp@1", 1).await;
+    assert_eq!(first.count(LAMP_B, "brightness@1"), 0);
+    home.rooms[0].name = "Office".into();
+    assign_room(&mut home, &[], LAMP_A, None).unwrap();
+    harness.emit(path, layout, json!(home)).unwrap();
+    common::fact_where(&harness, ZONE, schemas::zone(), |p| {
+        p["light_count"] == 1 && p["active_lights"] == 1
+    })
+    .await;
+    let answer = harness
+        .request(
+            ZONE,
+            schemas::request(),
+            json!({"action":"reset_override","path":"/late/lamp"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.payload["ok"], true);
+}

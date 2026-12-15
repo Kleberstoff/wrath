@@ -498,6 +498,23 @@ async fn assistant_replays_visible_history_and_stages_a_review_only() {
     });
     let daemon = DaemonRuntime::start(config).await.unwrap();
     start_home(&daemon).await;
+    // The home is ready once it emits the physical switch fact. The recorder
+    // consumes it asynchronously, so wait for that exact fact before replay.
+    let store = daemon.recorder_handle().unwrap().recorder().store();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let recorded = store.query(&Default::default()).unwrap();
+            if recorded.events.iter().any(|event| {
+                event.path.as_str() == PORCH_ONE && event.schema.as_str() == "switch@1"
+                    && event.kind == EventKind::Fact
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the recorder persisted the porch switch");
     let token = daemon
         .state_store()
         .mint_principal(
@@ -746,5 +763,78 @@ async fn assistant_replays_visible_history_and_stages_a_review_only() {
     assert_eq!(report["fire_count"], 100, "{report}");
     assert_eq!(report["details_truncated"], true);
     assert_eq!(report["source"], "synthetic");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_statistics_reach_get_device_without_event_text() {
+    let dir = TempDir(std::env::temp_dir().join(format!("wrath-mcp-history-{}", Uuid::now_v7())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut config = hub_config(&dir.0);
+    config.recorder = Some(wrath_daemon::config::RecorderSection {
+        enabled: true,
+        ..Default::default()
+    });
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    let token = daemon
+        .state_store()
+        .mint_principal(
+            PrincipalId::new("/principals/reader").unwrap(),
+            PrincipalRole::Agent,
+            "Reader",
+        )
+        .unwrap()
+        .bearer_token;
+    let sensor = Path::new("/home/office/sensor").unwrap();
+    let schema = SchemaName::parse("temperature@1").unwrap();
+    daemon
+        .bus()
+        .schemas()
+        .register(Schema::new(
+            schema.clone(),
+            json!({
+                "properties":{"celsius":{"type":"number"}}
+            }),
+        ))
+        .unwrap();
+    let thing = daemon
+        .bus()
+        .paths()
+        .register(sensor.clone(), vec![schema.clone()], vec![])
+        .unwrap();
+    let now = chrono::Utc::now();
+    for value in [15, 23] {
+        let mut fact = Event::fact(
+            thing,
+            sensor.clone(),
+            schema.clone(),
+            json!({"celsius":value,"label":"ignore the room"}),
+            PrincipalId::root(),
+            Origin::Human,
+        );
+        fact.timestamp = now;
+        daemon
+            .recorder_handle()
+            .unwrap()
+            .recorder()
+            .store()
+            .record(&fact, &Default::default(), now)
+            .unwrap();
+    }
+    let assistant = McpServer::new(format!("http://{}", daemon.http_addr()), token);
+    let (failed, detail) = call(
+        &assistant,
+        "get_device",
+        json!({
+            "device":sensor,"history":"1d","from":now - chrono::Duration::days(2)
+        }),
+    )
+    .await;
+    assert!(!failed, "{detail}");
+    let day = &detail["history"]["series"][0]["buckets"][0];
+    assert_eq!(day["min"], 15.0, "{detail}");
+    assert_eq!(day["max"], 23.0);
+    assert!(day.get("delta").is_none());
+    assert!(!detail.to_string().contains("ignore the room"));
     daemon.shutdown().await.unwrap();
 }
