@@ -11,6 +11,8 @@
 //! are sealed in the vault under `/adapters/<id>`, and only their names are kept beside the
 //! settings in `<data_dir>/plugin-settings/<id>.json`.
 
+pub mod bundled;
+pub use bundled::install_bundled_plugin;
 pub mod manage;
 pub mod schemas;
 
@@ -35,7 +37,7 @@ use wrath_plugin_host::engine::{PluginAdapter, Target};
 use wrath_plugin_host::manifest::{
     Derived, FieldKind as PluginFieldKind, FieldSpec, OAuthPlan, Transport, OAUTH_ACCESS,
 };
-use wrath_plugin_host::package::load_plugin;
+use wrath_plugin_host::package::{load_plugin, LoadedPlugin};
 use wrath_plugin_host::tcp::{TcpLanBroker, TcpLanPolicy};
 use wrath_plugin_host::transport::HostTransport;
 use wrath_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
@@ -109,6 +111,7 @@ struct PluginSnapshot {
 pub struct Plugins {
     data_dir: PathBuf,
     network: Option<PluginNetwork>,
+    bundled: BTreeMap<&'static str, Derived>,
     snapshot: watch::Sender<Arc<PluginSnapshot>>,
 }
 
@@ -151,6 +154,7 @@ impl Plugins {
         Self {
             data_dir: data_dir.to_path_buf(),
             network,
+            bundled: bundled::catalog(),
             snapshot: watch::Sender::new(Arc::default()),
         }
     }
@@ -283,37 +287,68 @@ impl Plugins {
         self.snapshot.send_if_modified(|plugins| Arc::make_mut(plugins).builtins.remove(id));
     }
 
-    fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<(), String> {
-        let dir = self.folder().join(name);
+    fn read_one(
+        &self,
+        dir: &Path,
+        name: &str,
+        set_up: &dyn Fn(&str) -> bool,
+    ) -> Result<LoadedPlugin, String> {
         let ranges: Option<Vec<&str>> = self
             .network
             .as_ref()
             .map(|n| n.lan_ranges.iter().map(String::as_str).collect());
-        let loaded = load_plugin(&dir, ranges.as_deref()).map_err(|e| e.to_string())?;
-        let id = loaded.derived.id.clone();
+        let loaded = load_plugin(dir, ranges.as_deref()).map_err(|e| e.to_string())?;
+        let id = &loaded.derived.id;
         if id != name {
             return Err(format!("the folder '{name}' holds the plugin '{id}'; a plugin's folder is named after its id"));
         }
-        if let Some(problem) = id_problem(&id, set_up(&id)) {
+        if let Some(problem) = id_problem(id, set_up(id)) {
             return Err(problem);
         }
-        let title = loaded.derived.name.clone();
+        Ok(loaded)
+    }
+
+    fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<(), String> {
+        let dir = self.folder().join(name);
+        let loaded = self.read_one(&dir, name, set_up)?;
+        self.publish(name, || {
+            Arc::new(Installed {
+                id: Box::leak(name.to_owned().into_boxed_str()),
+                dir,
+                derived: loaded.derived,
+                codec: loaded.codec,
+            })
+        });
+        Ok(())
+    }
+
+    /// Run the same loader without making the bundle visible until Add succeeds.
+    pub(crate) fn stage_bundle(
+        &self,
+        id: &str,
+    ) -> std::io::Result<(Arc<Installed>, bundled::StagedBundle)> {
+        let staged = bundled::stage(&self.data_dir, id)?;
+        // The bundle catalog excludes all built-in ids.
+        let loaded = self.read_one(&staged.dir, id, &|_| false).map_err(std::io::Error::other)?;
+        let plugin = Arc::new(Installed {
+            id: staged.id,
+            dir: staged.target.clone(),
+            derived: loaded.derived,
+            codec: loaded.codec,
+        });
+        Ok((plugin, staged))
+    }
+
+    fn publish(&self, name: &str, plugin: impl FnOnce() -> Arc<Installed>) {
         if self.snapshot.send_if_modified(|plugins| {
             if plugins.builtins.contains(name) || matches!(plugins.entries.get(name), Some(Ok(_))) {
                 return false;
             }
-            let installed = Installed {
-                id: Box::leak(id.into_boxed_str()),
-                dir,
-                derived: loaded.derived,
-                codec: loaded.codec,
-            };
-            Arc::make_mut(plugins).entries.insert(name.to_owned(), Ok(Arc::new(installed)));
+            Arc::make_mut(plugins).entries.insert(name.to_owned(), Ok(plugin()));
             true
         }) {
-            tracing::info!(plugin = %name, "loaded the plugin {title}");
+            tracing::info!(plugin = %name, "loaded the plugin");
         }
-        Ok(())
     }
 
     /// The plugin `id`, when it is loaded.
@@ -325,6 +360,55 @@ impl Plugins {
     pub fn all(&self) -> Vec<Arc<Installed>> {
         let plugins = self.snapshot.borrow().clone();
         plugins.entries.values().filter_map(|p| p.as_ref().ok()).cloned().collect()
+    }
+
+    /// A local install always wins, including a folder that failed to load. A missing
+    /// plugin with existing settings requires recovery, not a second Add.
+    pub(crate) fn available_bundle(&self, id: &str) -> Option<&Derived> {
+        let derived = self.bundled.get(id)?;
+        let folder = self.folder();
+        match std::fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        if self.settings_file(id).try_exists().ok()? {
+            return None;
+        }
+        match std::fs::symlink_metadata(folder.join(id)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(derived),
+            _ => None,
+        }
+    }
+
+    /// Installed and available plugins share the same manifest-derived form.
+    pub(crate) fn catalog(&self, watch: bool) -> Vec<CatalogEntry> {
+        let installed = self.all();
+        let mut entries = Vec::new();
+        for plugin in &installed {
+            let state = if self.settings(plugin.id).is_some() {
+                CatalogState::Added
+            } else {
+                CatalogState::NotAdded
+            };
+            entries.push(catalog_entry(plugin, state, watch));
+        }
+        for id in self.bundled.keys() {
+            if installed.iter().any(|plugin| plugin.id == *id) {
+                continue;
+            }
+            if let Some(derived) = self.available_bundle(id) {
+                entries.push(manifest_entry(derived, CatalogState::NotAdded, watch));
+            }
+        }
+        // Keep the picker description short, preserving custom descriptions on disk.
+        if let Some(ring) = self.bundled.get("ring") {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.id == "ring" && entry.summary == ring.summary) {
+                entry.summary = "Button presses, motion and battery levels from Ring devices.".into();
+            }
+        }
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        entries
     }
 
     /// The folders that were not loaded, with why.
@@ -420,7 +504,10 @@ pub fn form_field(spec: &FieldSpec) -> FormField {
 
 /// The catalog entry of an installed plugin.
 pub fn catalog_entry(installed: &Installed, state: CatalogState, watch_only: bool) -> CatalogEntry {
-    let derived = &installed.derived;
+    manifest_entry(&installed.derived, state, watch_only)
+}
+
+fn manifest_entry(derived: &Derived, state: CatalogState, watch_only: bool) -> CatalogEntry {
     let blocked = (watch_only && derived.controls_devices)
         .then(|| crate::catalog::WATCH_ONLY_MESSAGE.to_string());
     CatalogEntry {

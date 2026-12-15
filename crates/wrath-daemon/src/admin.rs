@@ -1197,7 +1197,7 @@ impl AdminActor {
         // listed, and a turned-off integration lists nothing. The devices that stay (renamed
         // or not: a rename keeps a device's id) mount again with the same ids when it starts.
         self.runtime.retire_things(id);
-        self.runtime.swap_config(candidate);
+        self.runtime.swap_config(candidate).await;
         Arc::make_mut(&mut self.books).managed.insert(
             id.to_string(),
             ManagedEntry {
@@ -1337,9 +1337,18 @@ impl AdminActor {
     }
 
     async fn form_add(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        let watch = Self::watch_only(&self.runtime.config());
+        let plugins = self.runtime.plugins();
         if let Some(plugin) = self.plugin(id) {
-            let watch = Self::watch_only(&self.runtime.config());
-            return crate::plugins::manage::add(&self.runtime, &plugin, request, watch).await;
+            return crate::plugins::manage::add(&self.runtime, &plugin, None, request, watch).await;
+        }
+        if let Some(bundle) = plugins.available_bundle(id) {
+            if watch && bundle.controls_devices {
+                return Err(watch_only());
+            }
+            let (plugin, staged) = plugins.stage_bundle(id)
+                .map_err(|err| not_kept(&plugins.folder(), err))?;
+            return crate::plugins::manage::add(&self.runtime, &plugin, Some(staged), request, watch).await;
         }
         let (spec, _) = spec_or_404(id)?;
         let config = self.runtime.config();
@@ -1494,7 +1503,7 @@ impl AdminActor {
                 }
             }
         }
-        self.runtime.swap_config(managed::without_section(&config, id));
+        self.runtime.swap_config(managed::without_section(&config, id)).await;
         Arc::make_mut(&mut self.books).managed.remove(id);
         self.publish();
         self.runtime.forget(id).await;
@@ -1849,7 +1858,7 @@ impl AdminSnapshot {
         let books = &self.books;
         let watch = AdminActor::watch_only(&self.config);
         let ports = offered_serial_ports(&self.config);
-        let integrations = catalog::catalog_ids()
+        let mut integrations = catalog::catalog_ids()
             .filter_map(catalog::spec)
             .map(|spec| {
                 let state = if managed::has_section(&books.base, spec.id) {
@@ -1881,23 +1890,13 @@ impl AdminSnapshot {
                 }
             })
             .collect::<Vec<CatalogEntry>>();
-        // Installed plugins, each with the form its manifest derives. A plugin with the id of a
+        // Installed and bundled plugins share one form per id. A plugin with the id of a
         // built-in device integration that is not set up takes its place.
         let plugins = runtime.plugins();
         books.scan(plugins);
-        let installed = plugins.all();
-        let mut integrations: Vec<CatalogEntry> = integrations
-            .into_iter()
-            .filter(|entry| !installed.iter().any(|plugin| plugin.id == entry.id))
-            .collect();
-        for plugin in installed {
-            let state = if plugins.settings(plugin.id).is_some() {
-                CatalogState::Added
-            } else {
-                CatalogState::NotAdded
-            };
-            integrations.push(crate::plugins::catalog_entry(&plugin, state, watch));
-        }
+        let offered = plugins.catalog(watch);
+        integrations.retain(|entry| !offered.iter().any(|plugin| plugin.id == entry.id));
+        integrations.extend(offered);
         Ok(CatalogResponse { integrations })
     }
 
