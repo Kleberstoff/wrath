@@ -31,7 +31,7 @@ use wrath_plugin_host::package::{load_plugin, LoadedPlugin};
 use wrath_plugin_host::tcp::{TcpLanBroker, TcpLanPolicy};
 use wrath_plugin_host::transport::HostTransport;
 use wrath_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
-use wrath_plugin_host::{FileKv, PsychoScriptCodec};
+use wrath_plugin_host::{FileKv, PsychoScriptCodec, ScriptAdapter, ScriptPackage};
 use wrath_protocol::{
     AddMethod, CatalogEntry, CatalogState, FieldKind, FormField, IntegrationConnection,
     SelectOption,
@@ -74,7 +74,12 @@ pub struct PluginNetwork {
 /// One plugin the hub loaded.
 pub struct Installed {
     pub derived: Derived,
-    pub codec: Arc<PsychoScriptCodec>,
+    program: Program,
+}
+
+enum Program {
+    Legacy(Arc<PsychoScriptCodec>),
+    Script(Box<ScriptPackage>),
 }
 
 // One outcome per id, so a loaded plugin can never also be refused.
@@ -269,7 +274,7 @@ impl Plugins {
         self.publish(name, || {
             Arc::new(Installed {
                 derived: loaded.derived,
-                codec: loaded.codec,
+                program: Program::Legacy(loaded.codec),
             })
         });
         Ok(())
@@ -578,10 +583,19 @@ pub fn check_form(
     Ok(checked)
 }
 
-/// The addresses a secret may be sent to: the cloud's host, or every address typed in the form.
+/// The addresses a secret may be sent to: the declared API hosts or the addresses entered on the form.
 pub fn secret_hosts(derived: &Derived, values: &Map<String, Value>) -> Vec<String> {
     match &derived.transport {
-        Transport::CloudHttp { host, .. } => vec![host.clone()],
+        Transport::CloudHttp { host, .. } => derived
+            .capabilities
+            .iter()
+            .find_map(|cap| match cap {
+                wrath_core::SandboxCapability::Egress(wrath_core::EgressRule::HostPattern {
+                    hosts,
+                }) => Some(hosts.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| vec![host.clone()]),
         _ => Target::from_settings(derived, &Value::Object(values.clone()))
             .into_iter()
             .map(|t| t.host)
@@ -596,8 +610,20 @@ pub fn secret_hosts(derived: &Derived, values: &Map<String, Value>) -> Vec<Strin
 // ---------------------------------------------------------------------------------------------
 
 /// A replacement manifest cannot move previously sealed inputs to another service.
-fn same_service(plan: &OAuthPlan, credential: &OAuthCredential, hosts: &[String]) -> bool {
-    credential.allowed_hosts == hosts
+fn same_service(
+    installed: &Installed,
+    plan: &OAuthPlan,
+    credential: &OAuthCredential,
+    hosts: &[String],
+) -> bool {
+    // The original Tesla bundle only supported North America. Keep its vault
+    // restriction until settings are saved, and never extend this to local overrides.
+    const TESLA_NA: &str = "fleet-api.prd.na.vn.cloud.tesla.com";
+    let legacy_tesla = matches!(installed.program, Program::Script(_))
+        && installed.id() == "tesla"
+        && credential.allowed_hosts == [TESLA_NA]
+        && hosts.iter().any(|host| host == TESLA_NA);
+    (credential.allowed_hosts == hosts || legacy_tesla)
         && credential.token_url == plan.token_url
         && credential.token_auth == plan.token_auth
         && credential
@@ -707,7 +733,59 @@ impl IntegrationDriver for Installed {
     ) -> Result<Vec<Arc<dyn Adapter>>, String> {
         let derived = &self.derived;
         let vault = ctx.vault;
-        let targets = Target::from_settings(derived, &Value::Object(settings.values.clone()));
+        if !derived.secret_fields.is_empty() && vault.is_none() {
+            return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
+        }
+        let broker = Arc::new(match vault {
+            Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
+            None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
+        });
+        for key in &settings.secrets {
+            if derived
+                .http
+                .oauth
+                .as_ref()
+                .is_some_and(|plan| plan.uses_secret(key))
+            {
+                continue;
+            }
+            let store =
+                vault.ok_or_else(|| "Turn on the vault to use saved secrets.".to_string())?;
+            if store
+                .get(&derived.principal(), key)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err(format!("Save {key} in the vault for {}.", derived.name));
+            }
+        }
+        if let Some(plan) = &derived.http.oauth {
+            let hosts = secret_hosts(derived, &settings.values);
+            let saved = broker
+                .oauth()
+                .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
+                .map_err(|e| e.to_string())?;
+            if saved.is_none_or(|cred| !same_service(self, plan, &cred, &hosts)) {
+                return Err(format!(
+                    "Sign in to {} again from its settings.",
+                    derived.name
+                ));
+            }
+        }
+
+        let store = Arc::new(FileKv::new(state_file(ctx.data_dir, self.id())));
+        let values = Value::Object(settings.values);
+        let codec = match &self.program {
+            Program::Script(script) => {
+                let mut adapter = ScriptAdapter::new((**script).clone(), broker, store, values);
+                if let Some(network) = ctx.network {
+                    adapter = adapter.with_udp_network(network.bind, network.broadcast);
+                }
+                return Ok(vec![Arc::new(adapter)]);
+            }
+            Program::Legacy(codec) => codec.clone(),
+        };
+        let targets = Target::from_settings(derived, &values);
         let transport = if derived.tcp.is_some() {
             let policy = TcpLanPolicy::from_derived(derived).map_err(|e| e.to_string())?;
             HostTransport::tcp(Arc::new(TcpLanBroker::new(policy)))
@@ -727,60 +805,19 @@ impl IntegrationDriver for Installed {
                     }
                     HostTransport::udp(Arc::new(broker))
                 }
-                Transport::LanHttp { .. } | Transport::CloudHttp { .. } => {
-                    if !derived.secret_fields.is_empty() && vault.is_none() {
-                        return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
-                    }
-                    let broker = match vault {
-                        Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
-                        None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
-                    };
-                    for key in &settings.secrets {
-                        if derived
-                            .http
-                            .oauth
-                            .as_ref()
-                            .is_some_and(|plan| plan.uses_secret(key))
-                        {
-                            continue;
-                        }
-                        let store = vault
-                            .ok_or_else(|| "Turn on the vault to use saved secrets.".to_string())?;
-                        if store
-                            .get(&derived.principal(), key)
-                            .map_err(|e| e.to_string())?
-                            .is_none()
-                        {
-                            return Err(format!("Save {key} in the vault for {}.", derived.name));
-                        }
-                    }
-                    if let Some(plan) = &derived.http.oauth {
-                        let hosts = secret_hosts(derived, &settings.values);
-                        let saved = broker
-                            .oauth()
-                            .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
-                            .map_err(|e| e.to_string())?;
-                        if saved.is_none_or(|cred| !same_service(plan, &cred, &hosts)) {
-                            return Err(format!(
-                                "Sign in to {} again from its settings.",
-                                derived.name
-                            ));
-                        }
-                    }
-                    HostTransport::http(
-                        Arc::new(broker),
-                        derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
-                        derived.egress_options(),
-                    )
-                }
+                Transport::LanHttp { .. } | Transport::CloudHttp { .. } => HostTransport::http(
+                    broker,
+                    derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
+                    derived.egress_options(),
+                ),
             }
         };
         let adapter = PluginAdapter::new(
             derived.clone(),
             env!("CARGO_PKG_VERSION"),
-            Arc::clone(&self.codec) as Arc<dyn wrath_plugin_host::CodecRunner>,
+            codec,
             Arc::new(transport),
-            Arc::new(FileKv::new(state_file(ctx.data_dir, self.id()))),
+            store,
             targets,
         )
         .map_err(|e| e.to_string())?;
@@ -826,6 +863,58 @@ mod tests {
             .unwrap()
             .contains("remove it before"));
         assert_eq!(id_problem("nuki", false), None);
+    }
+
+    #[tokio::test]
+    async fn bundled_tesla_starts_with_a_north_america_only_grant() {
+        use wrath_adapter_vault::{OAuthBroker, SecretValue};
+
+        let legacy = derived("tesla");
+        let plan = legacy.http.oauth.as_ref().unwrap();
+        let vault = Arc::new(VaultStore::in_memory());
+        let oauth = OAuthBroker::disabled(vault.clone());
+        let hosts = secret_hosts(&legacy, &Map::new());
+        assert_eq!(hosts, ["fleet-api.prd.na.vn.cloud.tesla.com"]);
+        let credential = OAuthCredential {
+            token_url: plan.token_url.clone(),
+            token_auth: plan.token_auth,
+            client_id: "test-client".into(),
+            client_secret: None,
+            pkce_bootstrap: None,
+            access_token: SecretValue::from_utf8("access"),
+            refresh_token: Some(SecretValue::from_utf8("refresh")),
+            scopes: vec![],
+            allowed_hosts: hosts.clone(),
+            expires_at: None,
+        };
+        oauth
+            .register(legacy.principal(), OAUTH_ACCESS, credential)
+            .unwrap();
+
+        let tesla = bundled::catalog(None).remove("tesla").unwrap();
+        let settings = tesla
+            .validate(&DriverSettings {
+                enabled: true,
+                fields: Map::from_iter([
+                    ("client_id".into(), "test-client".into()),
+                    ("refresh_token".into(), "secret://refresh_token".into()),
+                ]),
+            })
+            .unwrap();
+        assert_eq!(secret_hosts(&tesla.derived, &settings.values).len(), 3);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DriverContext {
+            sightings: watch::channel(Arc::default()).1,
+            data_dir: dir.path(),
+            vault: Some(&vault),
+            network: None,
+        };
+        assert_eq!(tesla.start(ctx, settings).await.unwrap().len(), 1);
+        let saved = oauth
+            .load_persisted_bundle(&legacy.principal(), OAUTH_ACCESS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.allowed_hosts, hosts);
     }
 
     #[test]
