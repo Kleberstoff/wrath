@@ -612,19 +612,23 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
 #[test]
 fn overlapping_scan_cannot_refuse_an_already_loaded_plugin() {
     let dir = tempfile::tempdir().unwrap();
-    install(dir.path(), "wiz", "id = \"wiz\"", "id = \"ev\"");
-    std::fs::rename(dir.path().join("plugins/wiz"), dir.path().join("plugins/ev")).unwrap();
+    install(dir.path(), "wiz", "id = \"wiz\"", "id = \"cast\"");
+    std::fs::rename(
+        dir.path().join("plugins/wiz"),
+        dir.path().join("plugins/cast"),
+    )
+    .unwrap();
     let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
     plugins.scan(&|_| true);
-    assert!(plugins.refused().contains_key("ev"));
+    assert!(plugins.refused().contains_key("cast"));
 
     // Finish a successful scan while the older scan is still checking for a conflict.
     plugins.scan(&|_| {
         plugins.scan(&|_| false);
         true
     });
-    assert!(plugins.get("ev").is_some());
-    assert!(!plugins.refused().contains_key("ev"));
+    assert!(plugins.get("cast").is_some());
+    assert!(!plugins.refused().contains_key("cast"));
 }
 
 #[cfg(unix)]
@@ -2043,4 +2047,167 @@ async fn old_notification_form_upgrades_its_signing_key_and_keeps_the_default_ch
         assert!(body.to_string().contains("mock-1"), "{body}");
         hub.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_frigate_stills_follow_the_live_camera_and_stay_out_of_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    const JPEG: &[u8] = &[255, 216, 255, 1, 2, 3, 255, 217];
+    let app = Router::new()
+        .route(
+            "/api/config",
+            get(|| async { Json(json!({"cameras":{"front":{"friendly_name":"Porch"}}})) }),
+        )
+        .route(
+            "/api/stats",
+            get(|| async { Json(json!({"cameras":{"front":{"detection_fps":0}}})) }),
+        )
+        .route("/api/events", get(|| async { Json(json!([])) }))
+        .route("/api/front/latest.jpg", get(|| async { JPEG }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = DaemonConfig::from_toml_str_with_env(
+        &format!(
+            r#"
+        [daemon]
+        bind_addr="127.0.0.1:0"
+        data_dir="{0}"
+        root_token="${{ROOT}}"
+        [frigate]
+        enabled=true
+        [[frigate.sources]]
+        name="porch-video"
+        owned_prefix="/video"
+        backend="frigate"
+        host="127.0.0.1"
+        allowed_cidrs=["127.0.0.1/32"]
+        port={port}
+        camera_allowlist=["front"]
+    "#,
+            dir.path().display()
+        ),
+        |_| Some(ROOT_TOKEN.to_string()),
+    )
+    .unwrap();
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let camera = "/video/cameras/porch";
+    api.device(camera).await;
+    let devices = api.get("/v1/devices").await;
+    let device = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["path"] == camera)
+        .unwrap();
+    let id = device["id"].as_str().unwrap();
+    assert!(!device.to_string().contains("255,216"));
+    let url = format!("http://{}/v1/devices/{id}/snapshot", api.addr);
+    assert!(!api
+        .client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    for _ in 0..2 {
+        let response = api
+            .client
+            .get(&url)
+            .bearer_auth(ROOT_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{device}");
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), JPEG);
+    }
+    daemon.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn ocpp_waits_for_the_matching_reply_while_meter_reports_are_arriving() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = DaemonConfig::from_toml_str_with_env(
+        &format!(
+            r#"
+            [daemon]
+            bind_addr="127.0.0.1:0"
+            data_dir="{0}"
+            root_token="${{ROOT}}"
+            [ev]
+            enabled=true
+            [[ev.chargers]]
+            name="garage-wallbox"
+            owned_prefix="/garage"
+            transport="ocpp"
+            bind="127.0.0.1"
+            port={port}
+            allowed_cidrs=["127.0.0.1/32"]
+            charge_point_id="fixture"
+            max_amps=32
+            "#,
+            dir.path().display()
+        ),
+        |_| Some(ROOT_TOKEN.to_string()),
+    )
+    .unwrap();
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let text = |v: Value| Message::Text(v.to_string().into());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut socket, response) = loop {
+            let mut req = format!("ws://127.0.0.1:{port}/fixture").into_client_request().unwrap();
+            req.headers_mut().insert("sec-websocket-protocol", "ocpp1.6".parse().unwrap());
+            match tokio_tungstenite::connect_async(req).await {
+                Ok(session) => break session,
+                Err(tokio_tungstenite::tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => tokio::task::yield_now().await,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(response.headers()["sec-websocket-protocol"], "ocpp1.6");
+        let frame = |msg: Message| serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap();
+        socket.send(text(json!([2,"start","StartTransaction",{"connectorId":1}]))).await.unwrap();
+        let start = frame(socket.next().await.unwrap().unwrap());
+        assert_eq!(start[2]["transactionId"], 1);
+        let request = api.request(ROOT_TOKEN, "/garage/charger/1", "ev_charger@1", json!({"max_amps":16}));
+        tokio::pin!(request);
+        let charger = async {
+            let call = frame(socket.next().await.unwrap().unwrap());
+            assert_eq!(call[2], "SetChargingProfile");
+            let profile = &call[3]["csChargingProfiles"];
+            assert_eq!(profile["transactionId"], 1);
+            assert_eq!(profile["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"], 16);
+            socket.send(text(json!([2,"m","MeterValues",{"connectorId":1,"meterValue":[{"sampledValue":[{"measurand":"Current.Import","value":"16"}]}]}]))).await.unwrap();
+            assert_eq!(frame(socket.next().await.unwrap().unwrap()), json!([3,"m",{}]));
+            socket.send(text(json!([3,call[1],{"status":"Accepted"}]))).await.unwrap();
+        };
+        tokio::select! {
+            result = &mut request => panic!("request ended before the reply: {result:?}"),
+            () = charger => {}
+        }
+        let (kind, body) = request.await;
+        assert_eq!(kind, "response", "{body}");
+        assert_eq!(body["outcome"]["payload"]["ok"], true, "{body}");
+    }).await.unwrap();
+    daemon.shutdown().await.unwrap();
 }

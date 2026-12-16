@@ -48,6 +48,7 @@ enum Input {
 #[derive(Clone)]
 pub(super) struct Inbox {
     commands: Arc<Subscription>,
+    local_ack: bool,
     discovery: Option<Arc<Subscription>>,
     mdns: Option<String>,
     ssdp: Option<String>,
@@ -71,6 +72,7 @@ impl Inbox {
         });
         Ok(Self {
             commands: Arc::new(commands),
+            local_ack: d.explicit_ack(),
             discovery,
             mdns: d.discovery.mdns.clone(),
             ssdp: d.discovery.ssdp_st.clone(),
@@ -79,6 +81,9 @@ impl Inbox {
 
     pub(super) fn bind(self, tx: &mpsc::Sender<Call>, api: &mut Vec<(&'static str, V)>) {
         let mut bus = methods(tx, &["mount", "unmount", "emit", "refuse"]);
+        if self.local_ack {
+            bus.extend(methods(tx, &["ack"]));
+        }
         bus.push(("nextCommand", self.waiter(tx, true)));
         if self.discovery.is_some() {
             api.push((
@@ -196,13 +201,14 @@ impl<'a> Devices<'a> {
                 json!({"type":"object","required":[key],"properties":{(key):{"type":kind}}}),
             );
         }
+        let health = wrath_adapter_sdk::health::HealthTracker::new(ctx.manifest().name.clone());
         Self {
             ctx,
             derived,
             mounted: HashMap::new(),
             schemas,
             pending: None,
-            health: wrath_adapter_sdk::health::HealthTracker::new(derived.id.clone()),
+            health,
         }
     }
 
@@ -253,6 +259,22 @@ impl<'a> Devices<'a> {
                     .ok_or_else(|| error("expected fact payload"))?;
                 self.emit(text(args.first())?, text(args.get(1))?, payload)
             }
+            Op::Method("ack") => {
+                let request = self
+                    .pending
+                    .take()
+                    .ok_or_else(|| error("no pending command"))?;
+                self.ctx
+                    .emit(Event::response_to(
+                        &request,
+                        wrath_adapter_sdk::adapter_ack_name(),
+                        json!({"ok":true}),
+                        self.ctx.principal().clone(),
+                        Origin::Adapter,
+                    ))
+                    .map_err(|_| error("ack failed"))?;
+                Ok(V::Null)
+            }
             _ => self.refuse(),
         }
     }
@@ -292,9 +314,32 @@ impl<'a> Devices<'a> {
         let id = text(record.get("id"))?;
         let profile = text(record.get("profile"))?;
         let nested = id.split_once('/').is_some_and(|(group, key)| {
+            if self.derived.id == "ev" && group == "charger" {
+                let (n, reading) = key.split_once('/').unwrap_or((key, ""));
+                return matches!(n.parse::<u8>(), Ok(1..=8))
+                    && matches!(reading, "" | "power" | "energy");
+            }
+            if self.derived.id == "bambu" {
+                return !group.is_empty()
+                    && group.len() <= 48
+                    && group
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && matches!(
+                        key,
+                        "printer"
+                            | "bed-temperature"
+                            | "nozzle-temperature"
+                            | "chamber-temperature"
+                            | "chamber-light"
+                    );
+            }
             matches!(
                 (self.derived.id.as_str(), group),
-                ("calendar", "events")
+                ("unifi" | "frigate", "cameras")
+                    | ("unifi", "presence")
+                    | ("sonos", "speakers" | "groups")
+                    | ("calendar", "events")
                     | ("media", "players")
                     | ("tv", "tvs")
                     | ("notify", "channels")
@@ -336,14 +381,19 @@ impl<'a> Devices<'a> {
             let limit = match self.derived.id.as_str() {
                 "calendar" => 4097,
                 "media" => MAX_DEVICES + 1,
+                "unifi" | "sonos" => 129,
+                "frigate" => 65,
                 _ => MAX_DEVICES,
             };
             if self.mounted.len() >= limit {
                 return Err(error("device limit"));
             }
-            let path = Path::new(format!("/{}/{id}", self.derived.id))
+            let path = Path::new(format!("{}/{id}", self.derived.owned_prefix().as_str()))
                 .map_err(|_| error("invalid path"))?;
             let mut emits = p.published();
+            if self.derived.explicit_ack() {
+                emits.push(wrath_adapter_sdk::adapter_ack_name());
+            }
             emits.push(SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema"));
             let thing = self
                 .ctx
@@ -395,7 +445,8 @@ impl<'a> Devices<'a> {
         }
         let schema = SchemaName::parse(format!("{name}@1")).map_err(|_| error("invalid schema"))?;
         let request = self.pending.as_ref().filter(|r| {
-            r.thing_id == device.thing
+            !self.derived.explicit_ack()
+                && r.thing_id == device.thing
                 && (r.schema == schema
                     || matches!(
                         (r.schema.family(), name),
@@ -404,7 +455,10 @@ impl<'a> Devices<'a> {
         });
         let previous = device.retained.get(name);
         let confirmed = request.is_some_and(|r| {
-            if matches!(name, "notify.delivery" | "tv") {
+            if matches!(
+                name,
+                "notify.delivery" | "tv" | "sonos.control" | "media.announce"
+            ) {
                 return true;
             }
             progress(
@@ -414,7 +468,11 @@ impl<'a> Devices<'a> {
                 previous,
             ) != Progress::NotMoving
         });
-        if (name == "availability" && matches!(self.derived.id.as_str(), "tv" | "calendar"))
+        if (name == "availability"
+            && matches!(
+                self.derived.id.as_str(),
+                "tv" | "calendar" | "unifi" | "frigate" | "bambu" | "ev" | "sonos"
+            ))
             || name == "media.status"
         {
             let report = if payload["status"] == "down" || payload["last_snapshot_ok"] == false {
@@ -430,7 +488,13 @@ impl<'a> Devices<'a> {
             let principal = self.ctx.principal().clone();
             let origin = if matches!(
                 name,
-                "tv" | "media_player" | "calendar.event" | "calendar.feed" | "notify.delivery"
+                "tv" | "sonos.status"
+                    | "speaker.group"
+                    | "media.announce"
+                    | "media_player"
+                    | "calendar.event"
+                    | "calendar.feed"
+                    | "notify.delivery"
             ) {
                 Origin::ExternalUntrusted
             } else {
