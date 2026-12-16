@@ -35,36 +35,36 @@
 //! can arrive out of order:
 //!
 //! - A device-list poll sent before a command can be answered after the command was confirmed.
-//!   Polls and commands are stamped per thermostat in the SDK's [`StateFence`], and a fact from
-//!   a poll the fence calls stale is not published. An applied Pub/Sub event counts as a write
+//!   Polls and commands are stamped per thermostat in the SDK's [`StateFence`]. The state owner
+//!   skips stale slots before changing any facts. An applied Pub/Sub event counts as a write
 //!   too, so a poll that left before it does not overwrite it.
 //! - Of two commands to one thermostat the older one can be answered last; its answer is not
 //!   applied.
-//! - Pub/Sub does not deliver events in order. The codec applies an event field by field, only
-//!   where it is at least as new as what is known, and a confirmed command marks every field of
-//!   its thermostat with the moment it was sent (on this host's clock), so an event from before
-//!   the command, delivered late, is not applied.
+//! - Pub/Sub events are ordered per field by Google timestamps. When SDM returns a Date
+//!   header, its time also fences older events after a command. Without that header we
+//!   cannot date the confirmation. The host clock never participates in this comparison.
 
-use wrath_adapter_sdk::schemas::CameraEventHistory;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use wrath_adapter_sdk::schemas::CameraEventHistory;
 
-use parking_lot::Mutex;
+use tokio::sync::{mpsc, oneshot, watch};
+use url::Url;
+use wrath_adapter_sdk::names::{name_schema, NAME_SCHEMA};
 use wrath_adapter_sdk::pure::{SchemaTag, ThingKey};
 use wrath_adapter_sdk::wrath_core::{EgressRule, SafetyClass, Schema, SchemaName, SchemaPattern};
 use wrath_adapter_sdk::{
-    schemas, AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
-    StateFence,
+    schemas, AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError,
+    SdkResult, StateFence,
 };
-use wrath_adapter_vault::{is_valid_secret_name, EgressBroker, EgressRequest};
-use url::Url;
+use wrath_adapter_vault::{is_valid_secret_name, EgressBroker, EgressRequest, EgressResponse};
 
 use crate::codec::{
-    self, is_critical_schema_tag, NestCodec, NestEffect, NestInput, NestState, RequestTarget,
-    WireRequest, CRITICAL_SCHEMA_TAGS, DETECTION_SCHEMA_TAG, DOORBELL_RING_SCHEMA_TAG,
-    HUMIDITY_SCHEMA_TAG, MOTION_SCHEMA_TAG, SOUND_SCHEMA_TAG, TEMPERATURE_SCHEMA_TAG,
-    THERMOSTAT_SCHEMA_TAG,
+    self, is_critical_schema_tag, NestCodec, NestEffect, NestInput, NestState, RequestPurpose,
+    RequestTarget, WireRequest, CRITICAL_SCHEMA_TAGS, DETECTION_SCHEMA_TAG,
+    DOORBELL_RING_SCHEMA_TAG, HUMIDITY_SCHEMA_TAG, MOTION_SCHEMA_TAG, SOUND_SCHEMA_TAG,
+    TEMPERATURE_SCHEMA_TAG, THERMOSTAT_SCHEMA_TAG,
 };
 use crate::discovery::ADAPTER_ID;
 
@@ -452,6 +452,7 @@ pub fn nest_schemas() -> Vec<Schema> {
 pub fn nest_schemas_with_history(history: CameraEventHistory) -> Vec<Schema> {
     use wrath_adapter_sdk::schemas as shared;
     vec![
+        name_schema(),
         thermostat_schema(),
         temperature_schema(),
         humidity_schema(),
@@ -469,15 +470,7 @@ pub fn nest_schemas_with_history(history: CameraEventHistory) -> Vec<Schema> {
 /// [`SdkError::Handler`] when a registered descriptor is critical or a projected schema is not
 /// `SafetyClass::Standard`.
 pub fn validate_schemas(registered: &[Schema]) -> SdkResult<()> {
-    for tag in [
-        THERMOSTAT_SCHEMA_TAG,
-        TEMPERATURE_SCHEMA_TAG,
-        HUMIDITY_SCHEMA_TAG,
-        MOTION_SCHEMA_TAG,
-        DETECTION_SCHEMA_TAG,
-        DOORBELL_RING_SCHEMA_TAG,
-        SOUND_SCHEMA_TAG,
-    ] {
+    for &tag in EMITTED_TAGS {
         if is_critical_schema_tag(tag) {
             return Err(config_error(
                 "critical_schema",
@@ -513,6 +506,7 @@ pub fn validate_schemas(registered: &[Schema]) -> SdkResult<()> {
 }
 
 const EMITTED_TAGS: &[&str] = &[
+    NAME_SCHEMA,
     THERMOSTAT_SCHEMA_TAG,
     TEMPERATURE_SCHEMA_TAG,
     HUMIDITY_SCHEMA_TAG,
@@ -526,27 +520,193 @@ struct Shared {
     codec: NestCodec,
     config: NestConfig,
     broker: Arc<EgressBroker>,
-    state: Mutex<NestState>,
-    /// Orders polls, commands and applied events per thermostat; see the module documentation.
-    fence: Mutex<StateFence>,
+    snapshot: watch::Sender<Arc<Snapshot>>,
+    // The init hook hands one receiver to the runner on each supervisor start.
+    pending_inbox: watch::Sender<Option<mpsc::Receiver<Update>>>,
+}
+
+// Only the runner changes the fence and applies replies. Network requests run
+// concurrently and send their results back to the owner in completion order.
+#[derive(Clone)]
+struct Snapshot {
+    state: Arc<NestState>,
+    stamp: FenceStamp,
+    updates: Option<mpsc::Sender<Update>>,
+}
+
+enum Update {
+    Devices {
+        body: Vec<u8>,
+        stamp: FenceStamp,
+    },
+    Events {
+        body: Vec<u8>,
+        ack: oneshot::Sender<Vec<String>>,
+    },
+    Start {
+        key: ThingKey,
+        reply: oneshot::Sender<FenceStamp>,
+    },
+    Command {
+        req: Box<RequestContext>,
+        plan: Box<codec::CommandPlan>,
+        stamp: FenceStamp,
+        result: SdkResult<EgressResponse>,
+        more: bool,
+        reply: oneshot::Sender<SdkResult<Option<FenceStamp>>>,
+    },
+}
+
+fn stopped() -> SdkError {
+    SdkError::handler("unavailable", "the device state owner is not running")
 }
 
 impl Shared {
-    fn reduce(&self, input: NestInput) -> Vec<NestEffect> {
-        let mut guard = self.state.lock();
-        let (next, effects) = self.codec.reduce(&guard, input);
-        *guard = next;
-        effects
+    fn new(codec: NestCodec, config: NestConfig, broker: Arc<EgressBroker>) -> Self {
+        Self {
+            codec,
+            config,
+            broker,
+            snapshot: watch::channel(Arc::new(Snapshot {
+                state: Arc::default(),
+                stamp: StateFence::new().read_started(),
+                updates: None,
+            }))
+            .0,
+            pending_inbox: watch::channel(None).0,
+        }
     }
 
-    fn polled(&self) -> bool {
-        self.state.lock().polled
+    fn initialize(&self, state: NestState) {
+        let (tx, rx) = mpsc::channel(64);
+        self.pending_inbox.send_replace(Some(rx));
+        self.snapshot.send_replace(Arc::new(Snapshot {
+            state: Arc::new(state),
+            stamp: StateFence::new().read_started(),
+            updates: Some(tx),
+        }));
+    }
+
+    async fn submit(&self, update: Update) -> SdkResult<()> {
+        let tx = self.snapshot.borrow().updates.clone().ok_or_else(stopped)?;
+        tx.send(update).await.map_err(|_| stopped())
+    }
+
+    fn apply_update(
+        &self,
+        rt: &AdapterRuntime,
+        next: &mut Snapshot,
+        fence: &mut StateFence,
+        update: Update,
+    ) {
+        let publish = |next: &mut Snapshot, fence: &StateFence| {
+            next.stamp = fence.read_started();
+            self.snapshot.send_replace(Arc::new(next.clone()));
+        };
+        match update {
+            Update::Devices { body, stamp } => {
+                let mut effects = Vec::new();
+                self.codec.apply_devices(
+                    Arc::make_mut(&mut next.state),
+                    &mut effects,
+                    &body,
+                    |key| fence.is_current(key, stamp),
+                );
+                publish(next, fence);
+                self.apply_effects(rt, effects);
+            }
+            Update::Events { body, ack } => {
+                let (state, effects) = self
+                    .codec
+                    .reduce(&next.state, NestInput::PubSubPull { body });
+                next.state = Arc::new(state);
+                for effect in &effects {
+                    if let NestEffect::EmitFact { key, .. } = effect {
+                        let stamp = fence.command_started(key.as_str());
+                        fence.command_settled(key.as_str(), stamp);
+                    }
+                }
+                publish(next, fence);
+                let _ = ack.send(self.apply_effects(rt, effects));
+            }
+            Update::Start { key, reply } => {
+                let stamp = fence.command_started(key.as_str());
+                publish(next, fence);
+                let _ = reply.send(stamp);
+            }
+            Update::Command {
+                req,
+                plan,
+                stamp,
+                result,
+                more,
+                reply,
+            } => {
+                let key = plan.key.clone();
+                let current = fence.command_settled(key.as_str(), stamp);
+                let outcome = result.and_then(|response| {
+                    if !current {
+                        return Ok(None);
+                    }
+                    let google_time = google_date_ms(&response);
+                    let (mut state, effects) = self.codec.reduce(
+                        &next.state,
+                        NestInput::CommandReply {
+                            plan: *plan,
+                            body: response.body,
+                        },
+                    );
+                    if let Some(sent_at_ms) = google_time {
+                        let settled = NestInput::CommandSettled {
+                            key: key.clone(),
+                            sent_at_ms,
+                        };
+                        state = self.codec.reduce(&state, settled).0;
+                    }
+                    next.state = Arc::new(state);
+                    self.apply_command_effects(&req, effects)?;
+                    Ok(more.then(|| fence.command_started(key.as_str())))
+                });
+                publish(next, fence);
+                let _ = reply.send(outcome);
+            }
+        }
+    }
+
+    fn apply_command_effects(
+        &self,
+        req: &RequestContext,
+        effects: Vec<NestEffect>,
+    ) -> SdkResult<()> {
+        for effect in effects {
+            match effect {
+                NestEffect::EmitFact {
+                    key,
+                    schema,
+                    payload,
+                } => {
+                    let path = self.bus_path(&key);
+                    let handle = req.runtime.thing(&path).ok_or_else(|| {
+                        SdkError::handler("unknown_thing", format!("no Nest device at {path}"))
+                    })?;
+                    handle.emit_caused_by(&req.event, schema_name(schema.as_str())?, payload)?;
+                }
+                NestEffect::Diagnostic { code, message } => {
+                    tracing::warn!(%code, %message, "could not apply a Nest command reply");
+                }
+                NestEffect::Rejected { code, message } => {
+                    return Err(SdkError::handler(code, message));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn command_response(&self, key: &ThingKey) -> SdkResult<HandlerResponse> {
         let payload = self
             .codec
-            .command_response(&self.state.lock(), key)
+            .command_response(&self.snapshot.borrow().state, key)
             .ok_or_else(|| {
                 SdkError::handler(
                     "unknown_thing",
@@ -564,7 +724,11 @@ impl Shared {
     }
 
     /// Performs one HTTPS request through the host-owned egress broker.
-    async fn request(&self, rt: &AdapterRuntime, request: &WireRequest) -> SdkResult<Vec<u8>> {
+    async fn request(
+        &self,
+        rt: &AdapterRuntime,
+        request: &WireRequest,
+    ) -> SdkResult<EgressResponse> {
         let base = match request.target {
             RequestTarget::Sdm => &self.config.api_base_url,
             RequestTarget::PubSub => &self.config.pubsub_base_url,
@@ -601,7 +765,7 @@ impl Shared {
                 detail,
             });
         }
-        Ok(response.body)
+        Ok(response)
     }
 
     /// Performs every non-command effect and returns the Pub/Sub ids to acknowledge.
@@ -662,35 +826,40 @@ impl Shared {
         ack_ids
     }
 
-    /// Performs one full device-list poll and reports whether it succeeded.
-    async fn poll_devices_once(&self, rt: &AdapterRuntime) -> bool {
-        let request = self.codec.devices_request();
-        // Taken before the read goes out: a command sent after this makes its answer stale.
-        let stamp = self.fence.lock().read_started();
-        match self.request(rt, &request).await {
-            Ok(body) => {
+    fn transport_failed(
+        &self,
+        rt: &AdapterRuntime,
+        purpose: RequestPurpose,
+        err: &dyn std::fmt::Display,
+    ) {
+        let input = NestInput::TransportFailed {
+            purpose,
+            message: err.to_string(),
+        };
+        let (_, effects) = self.codec.reduce(&self.snapshot.borrow().state, input);
+        self.apply_effects(rt, effects);
+    }
+
+    async fn fetch_devices(&self, rt: &AdapterRuntime) -> Option<Vec<u8>> {
+        match self.request(rt, &self.codec.devices_request()).await {
+            Ok(response) => {
                 rt.connected();
-                let mut effects = self.reduce(NestInput::Devices { body });
-                {
-                    let fence = self.fence.lock();
-                    effects.retain(|effect| match effect {
-                        NestEffect::EmitFact { key, .. } => fence.is_current(key.as_str(), stamp),
-                        _ => true,
-                    });
-                }
-                self.apply_effects(rt, effects);
-                true
+                Some(response.body)
             }
             Err(err) => {
                 rt.not_connected(&err);
-                let effects = self.reduce(NestInput::TransportFailed {
-                    purpose: codec::RequestPurpose::Devices,
-                    message: err.to_string(),
-                });
-                self.apply_effects(rt, effects);
-                false
+                self.transport_failed(rt, RequestPurpose::Devices, &err);
+                None
             }
         }
+    }
+
+    async fn poll_devices_once(&self, rt: &AdapterRuntime) -> bool {
+        let stamp = self.snapshot.borrow().stamp;
+        let Some(body) = self.fetch_devices(rt).await else {
+            return false;
+        };
+        self.submit(Update::Devices { body, stamp }).await.is_ok()
     }
 
     /// Performs one Pub/Sub pull and acknowledges whatever it received.
@@ -704,46 +873,33 @@ impl Shared {
         {
             Ok(request) => request,
             Err(err) => {
-                let effects = self.reduce(NestInput::TransportFailed {
-                    purpose: codec::RequestPurpose::PubSubPull,
-                    message: err.to_string(),
-                });
-                self.apply_effects(rt, effects);
+                self.transport_failed(rt, RequestPurpose::PubSubPull, &err);
                 return false;
             }
         };
         let body = match self.request(rt, &request).await {
-            Ok(body) => body,
+            Ok(response) => response.body,
             Err(err) => {
-                let effects = self.reduce(NestInput::TransportFailed {
-                    purpose: codec::RequestPurpose::PubSubPull,
-                    message: err.to_string(),
-                });
-                self.apply_effects(rt, effects);
+                self.transport_failed(rt, RequestPurpose::PubSubPull, &err);
                 return false;
             }
         };
-        let effects = self.reduce(NestInput::PubSubPull { body });
-        {
-            // An applied event is the thermostat's own word: a poll that left before it is stale.
-            let mut fence = self.fence.lock();
-            for effect in &effects {
-                if let NestEffect::EmitFact { key, .. } = effect {
-                    let stamp = fence.command_started(key.as_str());
-                    let _ = fence.command_settled(key.as_str(), stamp);
-                }
-            }
+        let (ack, received) = oneshot::channel();
+        if self.submit(Update::Events { body, ack }).await.is_err() {
+            return false;
         }
-        let ack_ids = self.apply_effects(rt, effects);
+        let Ok(ack_ids) = received.await else {
+            return false;
+        };
         if !ack_ids.is_empty() {
             match self.codec.pubsub_ack_request(subscription, &ack_ids) {
                 Ok(request) => {
                     if let Err(err) = self.request(rt, &request).await {
-                        tracing::warn!(error = %err, "failed to acknowledge Nest Pub/Sub messages");
+                        self.transport_failed(rt, RequestPurpose::PubSubAck, &err);
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "could not build a Nest Pub/Sub acknowledgement");
+                    self.transport_failed(rt, RequestPurpose::PubSubAck, &err);
                 }
             }
         }
@@ -779,87 +935,65 @@ fn relative_key(path: &str, prefix: &str) -> SdkResult<ThingKey> {
 async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<HandlerResponse> {
     let key = relative_key(req.path().as_str(), &shared.config.owned_prefix)?;
     let schema = schema_tag(req.schema())?;
-    let effects = shared.reduce(NestInput::Command {
-        key: key.clone(),
-        schema,
-        payload: req.payload().clone(),
-    });
-
-    let mut plans = Vec::new();
-    for effect in effects {
-        match effect {
-            NestEffect::SendCommand { plan } => plans.push(plan),
-            NestEffect::Rejected { code, message } => {
-                return Err(SdkError::handler(code, message));
-            }
-            other => tracing::debug!(effect = ?other, "ignoring an unexpected command effect"),
-        }
-    }
+    let plans = shared
+        .codec
+        .plan_command(
+            &shared.snapshot.borrow().state,
+            &key,
+            &schema,
+            req.payload(),
+        )
+        .map_err(|err| SdkError::handler(err.code(), err.to_string()))?;
     if plans.is_empty() {
         // A display preference needs no cloud write and must not supersede
         // a command already in flight or advance the event timestamp fence.
         return shared.command_response(&key);
     }
 
-    let sent_at_ms = unix_millis_now();
-    let stamp = shared.fence.lock().command_started(key.as_str());
-    for plan in plans {
-        let body = match shared.request(&req.runtime, &plan.request).await {
-            Ok(body) => body,
-            Err(err) => {
-                let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
-                return Err(err);
-            }
-        };
-        // A newer command to this thermostat went out meanwhile: its answer, not this one,
-        // describes the thermostat now, so this one is answered but not applied.
-        if !shared.fence.lock().is_current(key.as_str(), stamp) {
-            continue;
-        }
-        let effects = shared.reduce(NestInput::CommandReply { plan, body });
-        for effect in effects {
-            match effect {
-                NestEffect::EmitFact {
-                    key: fact_key,
-                    schema,
-                    payload,
-                } => {
-                    let name = schema_name(schema.as_str())?;
-                    if fact_key == key {
-                        req.emit_fact_caused_by(name, payload)?;
-                    } else if let Some(handle) = req.runtime.thing(shared.bus_path(&fact_key)) {
-                        handle.emit(name, payload)?;
-                    }
-                }
-                NestEffect::Rejected { code, message } => {
-                    let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
-                    return Err(SdkError::handler(code, message));
-                }
-                NestEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "A Google Nest command ran into a problem");
-                }
-                other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
-            }
-        }
-    }
-
-    if shared.fence.lock().command_settled(key.as_str(), stamp) {
-        let _ = shared.reduce(NestInput::CommandSettled {
+    let (reply, started) = oneshot::channel();
+    shared
+        .submit(Update::Start {
             key: key.clone(),
-            sent_at_ms,
-        });
+            reply,
+        })
+        .await?;
+    let mut stamp = started.await.map_err(|_| stopped())?;
+    let mut plans = plans.into_iter();
+    while let Some(plan) = plans.next() {
+        let result = shared
+            .request(&req.runtime, &plan.request)
+            .await
+            .inspect_err(|err| {
+                shared.transport_failed(&req.runtime, RequestPurpose::Command, err);
+            });
+        let (reply, settled) = oneshot::channel();
+        shared
+            .submit(Update::Command {
+                req: Box::new(req.clone()),
+                plan: Box::new(plan),
+                stamp,
+                result,
+                more: !plans.as_slice().is_empty(),
+                reply,
+            })
+            .await?;
+        let Some(next) = settled.await.map_err(|_| stopped())?? else {
+            break;
+        };
+        stamp = next;
     }
-
     shared.command_response(&key)
 }
 
-/// This host's clock, as Unix milliseconds.
-fn unix_millis_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+/// HTTP Date has whole-second precision. Events in the same second still apply.
+fn google_date_ms(response: &EgressResponse) -> Option<i64> {
+    let (_, date) = response
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("date"))?;
+    chrono::DateTime::parse_from_rfc2822(date)
+        .ok()
+        .map(|time| time.timestamp_millis())
 }
 
 async fn sleep_or_shutdown(rt: &AdapterRuntime, duration: Duration) -> bool {
@@ -880,7 +1014,7 @@ async fn device_loop(rt: AdapterRuntime, shared: Arc<Shared>) {
     let base = duration_millis(shared.config.poll_interval);
     let cap = duration_millis(MAX_POLL_INTERVAL);
     let mut failures = 0u32;
-    let mut first = !shared.polled();
+    let mut first = !shared.snapshot.borrow().state.polled;
     loop {
         if !first {
             let delay = codec::backoff_delay_ms(base, failures, cap);
@@ -967,13 +1101,7 @@ pub fn build_nest_adapter_with_broker(
 
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
     let glob = format!("{prefix}/**");
-    let shared = Arc::new(Shared {
-        codec,
-        config,
-        broker,
-        state: Mutex::new(NestState::default()),
-        fence: Mutex::new(StateFence::new()),
-    });
+    let shared = Arc::new(Shared::new(codec, config, broker));
 
     // A loopback origin is only reachable under `LocalOnly`: the broker blocks a restricted
     // address even when a host pattern matches it, which is exactly the SSRF guarantee we want.
@@ -1014,20 +1142,41 @@ pub fn build_nest_adapter_with_broker(
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
-                if !shared.poll_devices_once(&rt).await {
-                    tracing::warn!(
-                        "initial Nest device poll did not complete; retrying on the poll interval"
-                    );
+                let mut state = NestState::default();
+                let mut effects = Vec::new();
+                if let Some(body) = shared.fetch_devices(&rt).await {
+                    shared
+                        .codec
+                        .apply_devices(&mut state, &mut effects, &body, |_| true);
                 }
+                shared.initialize(state);
+                shared.apply_effects(&rt, effects);
                 Ok(())
             }
         })
         .on_run(move |rt| {
             let shared = Arc::clone(&run_shared);
             async move {
+                let mut fence = StateFence::new();
+                let mut rx = shared
+                    .pending_inbox
+                    .send_replace(None)
+                    .ok_or_else(stopped)?;
+                let mut next = shared.snapshot.borrow().as_ref().clone();
                 let device = device_loop(rt.clone(), Arc::clone(&shared));
                 let events = pubsub_loop(rt.clone(), Arc::clone(&shared));
-                tokio::join!(device, events);
+                let polls = async {
+                    tokio::join!(device, events);
+                };
+                tokio::pin!(polls);
+                loop {
+                    tokio::select! {
+                        () = &mut polls => break,
+                        Some(update) = rx.recv() => {
+                            shared.apply_update(&rt, &mut next, &mut fence, update);
+                        }
+                    }
+                }
                 Ok(())
             }
         })
@@ -1146,6 +1295,103 @@ mod tests {
 
     fn base_config() -> NestConfig {
         NestConfig::new("example-project").with_secret_handle("secret://nest-oauth")
+    }
+
+    fn test_shared() -> Shared {
+        let config = base_config();
+        let broker = Arc::new(EgressBroker::new(Arc::new(
+            wrath_adapter_vault::VaultStore::in_memory(),
+        )));
+        Shared::new(config.codec().unwrap(), config, broker)
+    }
+
+    #[tokio::test]
+    async fn command_facts_use_their_own_device_and_keep_request_causality() -> SdkResult<()> {
+        use serde_json::json;
+        use wrath_adapter_sdk::TestHarness;
+
+        let shared = test_shared();
+        let source = "/nest/thermostat/0";
+        let target = "/nest/thermostat/1";
+        let app = AdapterApp::builder("nest", "/nest")?
+            .register_schema(schemas::thermostat_schema())
+            .mount_thing(
+                source,
+                vec![schemas::thermostat()],
+                vec![schemas::thermostat()],
+            )?
+            .mount_thing(target, vec![schemas::thermostat()], vec![])?
+            .on_request_json(
+                source,
+                SchemaPattern::Exact(schemas::thermostat()),
+                move |req| {
+                    let result = shared.apply_command_effects(
+                        &req,
+                        vec![NestEffect::EmitFact {
+                            key: ThingKey::new("thermostat/1").unwrap(),
+                            schema: SchemaTag::new(THERMOSTAT_SCHEMA_TAG).unwrap(),
+                            payload: json!({"mode":"cool"}),
+                        }],
+                    );
+                    async move {
+                        result?;
+                        Ok(HandlerResponse::json(json!({"mode":"heat"})))
+                    }
+                },
+            )?
+            .build()?;
+        let harness = TestHarness::new();
+        let _handle = harness.mount_app(Arc::new(app)).await?;
+        let response = harness
+            .request(source, schemas::thermostat(), json!({"mode":"heat"}))
+            .await?;
+        let fact = harness
+            .next_fact_matching("/nest/**", schemas::thermostat(), Duration::from_secs(2))
+            .await?;
+        assert_eq!(fact.path.as_str(), target);
+        assert_eq!(fact.payload["mode"], "cool");
+        assert_eq!(fact.causality.trace_id, response.causality.trace_id);
+        assert!(fact.causality.caused_by.is_some());
+        harness.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_queue_between_init_and_run_on_each_start() {
+        let shared = test_shared();
+        for _ in 0..2 {
+            shared.initialize(NestState::default());
+            let key = ThingKey::new("thermostat/0").unwrap();
+            let (reply, _started) = oneshot::channel();
+            shared
+                .submit(Update::Start {
+                    key: key.clone(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            let mut rx = shared.pending_inbox.send_replace(None).unwrap();
+            assert!(
+                matches!(rx.try_recv(), Ok(Update::Start { key: queued, .. }) if queued == key)
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_uses_only_the_cloud_date_for_event_ordering() {
+        let mut response = EgressResponse {
+            status: 200,
+            headers: vec![],
+            body: vec![],
+        };
+        assert_eq!(google_date_ms(&response), None);
+        response.headers.push(("Date".into(), "unknown".into()));
+        assert_eq!(google_date_ms(&response), None);
+        response.headers[0].1 = "Fri, 02 Jan 2026 03:04:05 GMT".into();
+        assert_eq!(
+            google_date_ms(&response),
+            crate::sdm::timestamp_millis("2026-01-02T03:04:05Z")
+        );
     }
 
     #[test]

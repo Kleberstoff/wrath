@@ -40,6 +40,8 @@ const SECRET_NAME: &str = "nest-oauth";
 const ACCESS_TOKEN: &str = "test-access-token";
 const REFRESHED_TOKEN: &str = "refreshed-access-token";
 const WAIT: Duration = Duration::from_secs(5);
+// Keep the simulated Google clock independent of the machine running the adapter.
+const SDM_DATE: &str = "Fri, 02 Jan 2026 03:04:05 GMT";
 
 /// The in-process stand-in for Google's two APIs.
 struct Mock {
@@ -102,6 +104,7 @@ fn devices_document() -> Value {
             {
                 "name": format!("enterprises/{PROJECT}/devices/{THERMOSTAT_ID}"),
                 "type": "sdm.devices.types.THERMOSTAT",
+                "parentRelations": [{"displayName":"Hallway"}],
                 "traits": {
                     "sdm.devices.traits.Connectivity": {"status": "ONLINE"},
                     "sdm.devices.traits.Temperature": {"ambientTemperatureCelsius": 21.5},
@@ -137,7 +140,7 @@ async fn execute_command(
     Path((_project, rest)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
     mock.record_auth(&headers);
     let Some((device_id, suffix)) = rest.split_once(':') else {
         return Err(StatusCode::NOT_FOUND);
@@ -170,7 +173,7 @@ async fn execute_command(
     if mock.hold.gate(Some(HoldTarget::CommandReply)).await {
         mock.hold.written();
     }
-    Ok(Json(reply))
+    Ok(([("date", SDM_DATE)], Json(reply)))
 }
 
 fn apply_command(device: &mut Value, document: &Value) -> Result<(), StatusCode> {
@@ -204,10 +207,10 @@ fn apply_command(device: &mut Value, document: &Value) -> Result<(), StatusCode>
                 .insert("mode".to_string(), params["mode"].clone());
         }
         "sdm.devices.commands.Fan.SetTimer" => {
-            let timer = if params["duration"] == json!("0s") {
-                "OFF"
-            } else {
-                "ON"
+            let timer = match params["timerMode"].as_str() {
+                Some("ON") if params["duration"].is_string() => "ON",
+                Some("OFF") if params.get("duration").is_none() => "OFF",
+                _ => return Err(StatusCode::BAD_REQUEST),
             };
             trait_object(traits, "sdm.devices.traits.Fan")
                 .insert("timerMode".to_string(), json!(timer));
@@ -363,6 +366,12 @@ async fn a_thermostat_polls_and_executes_a_real_command_document() {
     let harness = TestHarness::new();
     let _handle = harness.mount_app(app).await.expect("mount the adapter");
 
+    let name = harness
+        .next_fact_matching(THERMOSTAT_PATH, wrath_adapter_sdk::names::name(), WAIT)
+        .await
+        .expect("a retained name from the room");
+    assert_eq!(name.payload, json!({"name":"Hallway Thermostat"}));
+
     let state = harness
         .next_fact_matching("/nest/thermostat/0", schemas::thermostat(), WAIT)
         .await
@@ -428,6 +437,18 @@ async fn a_thermostat_polls_and_executes_a_real_command_document() {
         }),
         "the mock must have received SetCool: {commands:?}"
     );
+
+    for (seconds, expected) in [(900, "on"), (0, "off")] {
+        let response = harness
+            .request(
+                THERMOSTAT_PATH,
+                schemas::thermostat(),
+                json!({"fan_timer_seconds": seconds}),
+            )
+            .await
+            .expect("fan timer response");
+        assert_eq!(response.payload["fan_timer_mode"], expected);
+    }
 
     let authorizations = mock.authorizations();
     assert!(
@@ -762,6 +783,17 @@ async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmati
         .await
         .expect("the held reply was handled");
 
+    // A display preference reads the cached state without another cloud command.
+    let cached = harness
+        .request(
+            THERMOSTAT_PATH,
+            schemas::thermostat(),
+            json!({"display_units":"celsius"}),
+        )
+        .await
+        .expect("read the confirmed setpoint");
+    assert_eq!(cached.payload["target_celsius"], 23.0);
+
     let setpoints = queued_setpoints(&harness).await;
     let confirmed = setpoints
         .iter()
@@ -820,7 +852,10 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
 async fn an_event_published_before_a_command_never_overwrites_its_confirmation() {
     let (harness, mock) = start(config("http://127.0.0.1:1")).await;
 
-    let before_command = Utc::now() - ChronoDuration::seconds(2);
+    let google_time = chrono::DateTime::parse_from_rfc2822(SDM_DATE)
+        .unwrap()
+        .with_timezone(&Utc);
+    let before_command = google_time - ChronoDuration::seconds(2);
     let response = harness
         .request(
             THERMOSTAT_PATH,
@@ -846,6 +881,14 @@ async fn an_event_published_before_a_command_never_overwrites_its_confirmation()
         Some(&json!(23.0)),
         "after the confirmed 23 the setpoint was published as {setpoints:?}"
     );
+    // The next cloud report must pass even when the host clock is far ahead.
+    mock.queued.lock().expect("queue lock").push(setpoint_event(
+        "after",
+        google_time + ChronoDuration::seconds(1),
+        24.0,
+    ));
+    acknowledged(&mock, "after").await;
+    assert_eq!(queued_setpoints(&harness).await.last(), Some(&json!(24.0)));
     harness.shutdown();
 }
 
