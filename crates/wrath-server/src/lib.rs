@@ -31,13 +31,14 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use wrath_protocol::routes;
 use axum::{Extension, Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
 use futures_util::Stream;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -398,6 +399,34 @@ pub fn build_hub_router(
     build_router_inner(ctx, None, ui, admin, rooms, error_logs)
 }
 
+// Keep each handler beside its feature. Only this adapter translates a protocol
+// operation to Axum; the same path can have several independent methods.
+trait Mount {
+    fn mount<H, T>(self, route: routes::RouteDef, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static;
+}
+
+impl Mount for Router<AppState> {
+    fn mount<H, T>(self, route: routes::RouteDef, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, AppState>,
+        T: 'static,
+    {
+        use axum::routing::MethodFilter;
+        use routes::Method;
+        let method = match route.method {
+            Method::Get => MethodFilter::GET,
+            Method::Post => MethodFilter::POST,
+            Method::Put => MethodFilter::PUT,
+            Method::Patch => MethodFilter::PATCH,
+            Method::Delete => MethodFilter::DELETE,
+        };
+        self.route(route.path, axum::routing::on(method, handler))
+    }
+}
+
 fn build_router_inner(
     ctx: AdapterContext,
     root_auth: Option<RootBearerAuth>,
@@ -422,28 +451,30 @@ fn build_router_inner(
     // Every route but the three open ones checks the access token before it reads a path,
     // a query or a body, so a caller with no token is only ever told to sign in.
     let protected = Router::new()
-        .route("/v1/events", get(handle_stream_events).post(handle_emit_event))
-        .route("/v1/requests", post(handle_submit_request))
-        .route("/v1/requests/preview", post(handle_preview_request))
-        .route("/v1/requests/undo", post(handle_undo_action))
-        .route("/v1/paths", get(handle_list_paths))
-        .route("/v1/schemas", get(handle_list_schemas))
-        .route("/v1/grants", get(handle_list_grants))
-        .route("/v1/integrations", get(handle_list_integrations))
-        .route("/v1/devices", get(handle_list_devices))
-        .route("/v1/devices/{id}/snapshot", get(snapshot::handle))
-        .route("/v1/statistics", post(statistics::handle))
-        .route("/v1/rooms", get(handle_list_rooms))
-        .route("/v1/approvals", get(handle_list_approvals).post(handle_request_approval))
-        .route("/v1/approvals/{id}", post(handle_submit_approval))
+        .mount(routes::LIST_INTEGRATIONS, handle_list_integrations)
+        .mount(routes::LIST_DEVICES, handle_list_devices)
+        .mount(routes::CAMERA_SNAPSHOT, snapshot::handle)
+        .mount(routes::DEVICE_STATISTICS, statistics::handle)
+        .mount(routes::LIST_ROOMS, handle_list_rooms)
+        .mount(routes::LIST_APPROVALS, handle_list_approvals)
+        .mount(routes::STREAM_EVENTS, handle_stream_events)
+        .mount(routes::EMIT_EVENT, handle_emit_event)
+        .mount(routes::SUBMIT_REQUEST, handle_submit_request)
+        .mount(routes::PREVIEW_REQUEST, handle_preview_request)
+        .mount(routes::REQUEST_APPROVAL, handle_request_approval)
+        .mount(routes::UNDO_ACTION, handle_undo_action)
+        .mount(routes::LIST_PATHS, handle_list_paths)
+        .mount(routes::LIST_SCHEMAS, handle_list_schemas)
+        .mount(routes::LIST_GRANTS, handle_list_grants)
+        .mount(routes::SUBMIT_APPROVAL, handle_submit_approval)
         .merge(integration_admin::routes())
         .merge(rooms::routes())
         .merge(error_logs::routes())
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token));
     let router = Router::new()
-        .route("/v1/hub", get(handle_hub))
-        .route("/v1/health", get(handle_health))
-        .route("/v1/openapi.json", get(handle_openapi))
+        .mount(routes::GET_HUB, handle_hub)
+        .mount(routes::GET_HEALTH, handle_health)
+        .mount(routes::GET_OPENAPI, handle_openapi)
         .merge(protected)
         .fallback(handle_fallback)
         .method_not_allowed_fallback(handle_method_not_allowed)
@@ -1261,6 +1292,19 @@ fn visible_records(session: &PrincipalSession) -> Result<Vec<wrath_protocol::Thi
     Ok(records)
 }
 
+#[derive(serde::Deserialize)]
+struct AdapterReport {
+    status: ConnectionStatus,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionStatus {
+    Disconnected,
+    #[serde(other)]
+    Other,
+}
+
 /// Devices visible to `session`, derived from its visible Things and retained state.
 fn session_devices(
     session: &PrincipalSession,
@@ -1276,7 +1320,9 @@ fn session_devices(
     for event in drain_retained(sub) {
         let family = devices::schema_family(event.schema.as_str());
         if family == "adapter.health"
-            && event.payload.get("status").and_then(serde_json::Value::as_str) == Some("disconnected")
+            && matches!(AdapterReport::deserialize(&event.payload), Ok(AdapterReport {
+                status: ConnectionStatus::Disconnected,
+            }))
         {
             let owner = records
                 .iter()
@@ -1769,14 +1815,12 @@ async fn handle_stream_events(
                     });
                     // Diagnostics publishes every subject on one path. A read
                     // grant on that path is not a read grant on each subject.
-                    let hidden_subject = delivery.event.schema.family() == "device.health" && {
-                        let payload = &delivery.event.payload;
-                        !payload.get("subject_path").and_then(serde_json::Value::as_str)
-                            .and_then(|p| Path::new(p).ok())
-                            .and_then(|p| stream_session.resolve_path(&p))
-                            .is_some_and(|id| payload.get("subject_thing_id").and_then(serde_json::Value::as_str)
-                                == Some(id.to_string().as_str()) && stream_session.thing_safety(id).is_some())
-                    };
+                    let hidden_subject = delivery.event.schema.family() == "device.health"
+                        && !wrath_protocol::HealthSubject::deserialize(&delivery.event.payload)
+                            .is_ok_and(|subject| {
+                                stream_session.resolve_path(&subject.path) == Some(subject.thing_id)
+                                    && stream_session.thing_safety(subject.thing_id).is_some()
+                            });
                     if is_hidden || hidden_subject {
                         if let Some(ack) = delivery.ack {
                             ack.ack();
@@ -2333,5 +2377,29 @@ mod tests {
         assert_eq!(prov_stderr.source, RootTokenSource::Generated);
         assert!(prov_stderr.should_print_stderr);
         assert_ne!(prov_stderr.token, prov_file.token);
+    }
+}
+
+
+#[cfg(test)]
+mod route_tests {
+    use std::collections::BTreeSet;
+    use wrath_protocol::routes::ALL_ROUTES;
+
+    #[test]
+    fn registry_and_openapi_have_identical_operations() {
+        let registry: BTreeSet<_> = ALL_ROUTES.iter()
+            .map(|r| (r.path, r.method.as_str().to_ascii_lowercase(), r.name))
+            .collect();
+        let spec = wrath_protocol::openapi_spec();
+        let mut documented = BTreeSet::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            for (method, operation) in item.as_object().unwrap() {
+                let name = operation["operationId"].as_str().expect("operation id");
+                documented.insert((path.as_str(), method.clone(), name));
+            }
+        }
+        assert_eq!(registry.len(), ALL_ROUTES.len());
+        assert_eq!(registry, documented);
     }
 }
