@@ -190,7 +190,7 @@ pub fn kind_word(kind: DeviceKind) -> &'static str {
         DeviceKind::Vacuum => "Vacuum",
         DeviceKind::Valve => "Water valve",
         DeviceKind::Irrigation => "Sprinklers",
-        DeviceKind::Media => "Speaker or TV",
+        DeviceKind::MediaPlayer => "Speaker or TV",
         DeviceKind::Camera => "Camera",
         DeviceKind::Thermostat => "Thermostat",
         DeviceKind::Lock => "Lock",
@@ -201,7 +201,7 @@ pub fn kind_word(kind: DeviceKind) -> &'static str {
         DeviceKind::Light => "Light",
         DeviceKind::Outlet => "Outlet",
         DeviceKind::Switch => "Switch",
-        DeviceKind::Sensor => "Sensor",
+        DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy => "Sensor",
         DeviceKind::Other => "Device",
     }
 }
@@ -315,7 +315,7 @@ pub fn action_choices(state: &State, target: &ActionTarget, unit: TempUnit) -> V
             }
             out
         }
-        DeviceKind::Media => [
+        DeviceKind::MediaPlayer => [
             (DeviceAction::MediaPlay, "Play".to_owned()),
             (DeviceAction::MediaPause, "Pause".to_owned()),
             (DeviceAction::MediaSetVolume(0.2), "Volume 20%".to_owned()),
@@ -357,7 +357,8 @@ pub fn action_choices(state: &State, target: &ActionTarget, unit: TempUnit) -> V
         .into_iter()
         .filter_map(|(action, text)| request(action, text.to_owned()))
         .collect(),
-        DeviceKind::Camera | DeviceKind::Sensor | DeviceKind::Other => Vec::new(),
+        DeviceKind::Camera | DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy
+        | DeviceKind::Other => Vec::new(),
     }
 }
 
@@ -438,7 +439,7 @@ mod tests {
         }
         assert!(targets.iter().any(|t| t.kind == DeviceKind::Thermostat));
         assert!(targets.iter().any(|t| t.kind == DeviceKind::Vacuum));
-        assert!(targets.iter().any(|t| t.kind == DeviceKind::Media));
+        assert!(targets.iter().any(|t| t.kind == DeviceKind::MediaPlayer));
     }
 
     #[test]

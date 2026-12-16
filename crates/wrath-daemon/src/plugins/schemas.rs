@@ -1,13 +1,4 @@
-//! The hub's own definition of every trait a plugin may name.
-//!
-//! A plugin never registers a schema: it names standard traits in `[profiles]`, and the hub
-//! registers, as root, once a plugin is installed and again before each plugin starts (so before
-//! any plugin mounts a Thing), the one shared definition of each
-//! (`wrath_adapter_sdk::schemas`, the same constructors the built-in integrations use, so the
-//! hub's one-definition rule holds). Whether a trait is `SafetyClass::Critical` is decided here,
-//! by the hub, never by a plugin: `lock@1`, `cover@1`, `valve@1` and `security_system@1` are
-//! Critical, and `blind@1` is one of the hub's protected kinds, so a family member's change to
-//! any of them waits for an approval.
+//! Plugins name capabilities. The hub registers the same descriptors as built-in adapters.
 
 use wrath_adapter_sdk::schemas as sdk;
 use wrath_core::{CoreError, EventBus, Schema};
@@ -18,39 +9,13 @@ pub const HOST_TRAITS: &[&str] = &["availability", "name"];
 
 /// The hub's descriptor for the trait `name` (`switch`, `lock`, `availability`, ...).
 pub fn descriptor(name: &str) -> Option<Schema> {
-    Some(match name {
-        "switch" => sdk::switch_schema(),
-        "brightness" => sdk::brightness_schema(),
-        "color" => sdk::color_schema(),
-        "color_temp" => sdk::color_temp_schema(),
-        "fan" => sdk::fan_schema(),
-        "blind" => sdk::blind_schema(),
-        "cover" => sdk::cover_schema(),
-        "lock" => sdk::lock_schema(),
-        "valve" => sdk::valve_schema(),
-        "thermostat" => sdk::thermostat_schema(),
-        "security_system" => sdk::security_system_schema(),
-        "media_player" => sdk::media_player_schema(),
-        "temperature" => sdk::temperature_schema(),
-        "humidity" => sdk::humidity_schema(),
-        "occupancy" => sdk::occupancy_schema(),
-        "motion" => sdk::motion_schema(),
-        "contact" => sdk::contact_schema(),
-        "illuminance" => sdk::illuminance_schema(),
-        "leak" => sdk::leak_schema(),
-        "smoke" => sdk::smoke_schema(),
-        "co" => sdk::co_schema(),
-        "power" => sdk::power_schema(),
-        "energy" => sdk::energy_schema(),
-        "energy_price" => sdk::energy_price_schema(),
-        "battery" => sdk::battery_schema(),
-        "number" => wrath_adapter_esphome::schemas::number_schema(),
-        "select" => wrath_adapter_esphome::schemas::select_schema(),
-        "button" => sdk::button_schema(),
-        "availability" => sdk::availability_schema(),
-        "name" => wrath_adapter_sdk::names::name_schema(),
-        _ => return None,
-    })
+    if name == "name" {
+        return Some(wrath_adapter_sdk::names::name_schema());
+    }
+    if name == sdk::traits::AVAILABILITY.name {
+        return Some(sdk::traits::AVAILABILITY.to_schema());
+    }
+    wrath_plugin_host::traits::standard_trait(name).map(|spec| spec.to_schema())
 }
 
 /// Every definition a plugin's Things may use: the standard and extended traits, the host's
@@ -58,9 +23,8 @@ pub fn descriptor(name: &str) -> Option<Schema> {
 pub fn hub_schemas() -> Vec<Schema> {
     let mut all: Vec<Schema> = ALL_TRAITS
         .iter()
-        .map(|spec| spec.name)
-        .chain(HOST_TRAITS.iter().copied())
-        .filter_map(descriptor)
+        .map(|spec| spec.to_schema())
+        .chain(HOST_TRAITS.iter().copied().filter_map(descriptor))
         .collect();
     all.push(sdk::adapter_error_schema());
     all
@@ -78,7 +42,7 @@ pub fn register(bus: &EventBus) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wrath_core::SafetyClass;
+    use wrath_core::{ProfileTrait, SafetyClass};
     use wrath_plugin_host::traits::standard_trait;
 
     #[test]
@@ -114,7 +78,7 @@ mod tests {
             let schema = descriptor(name).unwrap();
             assert_eq!(schema.safety, SafetyClass::Critical, "{name}");
             assert!(
-                standard_trait(name).unwrap().actuates,
+                standard_trait(name).unwrap().actuates(),
                 "{name} must keep confirm on"
             );
         }
@@ -125,7 +89,7 @@ mod tests {
             let spec = standard_trait(schema.name.family())
                 .expect("a Critical schema is a standard trait");
             assert!(
-                spec.actuates && spec.accepts_requests,
+                spec.actuates() && spec.accepts_requests(),
                 "{} is Critical but does not actuate",
                 schema.name
             );

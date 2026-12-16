@@ -16,7 +16,6 @@ use crate::devices::model::{Detail, ThermoMode};
 use crate::protocol::{Event, EventKind, SubmitRequestBody};
 use crate::state::{
     DEFAULT_REQUEST_DEADLINE_MS, Effect, LOCK_CONFIRM_TICKS, OptimisticRollback, State,
-    THERMOSTAT_MAX_C, THERMOSTAT_MIN_C,
 };
 
 /// Longest code the keypad accepts, matching the alarm schema's `maxLength`.
@@ -297,7 +296,7 @@ fn thermostat_step(state: &State, path: &str, which: Setpoint, steps: i32) -> Op
     }
     let unit = state.devices.unit;
     let delta = unit.step_celsius() * f64::from(steps);
-    let clamp = |c: f64| format::setpoint_celsius(c, unit).clamp(THERMOSTAT_MIN_C, THERMOSTAT_MAX_C);
+    let clamp = |c: f64| crate::state::THERMOSTAT_STEPPER.clamp(format::setpoint_celsius(c, unit));
     match (which, t.range) {
         (Setpoint::Target, _) => Some(DeviceAction::SetThermostatTarget(clamp(t.target_c? + delta))),
         (Setpoint::Heat, Some((h, c))) => {
@@ -723,6 +722,12 @@ mod tests {
         let mut s = connected();
         s.devices.unit = TempUnit::Celsius;
         let path = "/home/living/thermostat".to_owned();
+        for (steps, target) in [(-100, 10.), (100, 30.)] {
+            assert_eq!(
+                thermostat_step(&s, &path, Setpoint::Target, steps),
+                Some(DeviceAction::SetThermostatTarget(target))
+            );
+        }
         let effects = dev(&mut s, DeviceMsg::StepThermostat { path: path.clone(), which: Setpoint::Target, steps: 1 });
         let [Effect::SendRequest { body, .. }] = effects.as_slice() else { panic!() };
         assert_eq!(body.payload, json!({ "target_celsius": 22.0 }));

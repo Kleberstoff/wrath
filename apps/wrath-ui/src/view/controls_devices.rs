@@ -1146,7 +1146,7 @@ pub(super) fn disclosure_label(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Light => "Colour",
         DeviceKind::Thermostat => "Mode",
-        DeviceKind::Media => "Sound",
+        DeviceKind::MediaPlayer => "Sound",
         DeviceKind::Valve => "Run length",
         DeviceKind::Printer => "Temperatures",
         _ => "More",

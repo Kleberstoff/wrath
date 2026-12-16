@@ -85,28 +85,8 @@ pub fn humanize_word(raw: &str) -> String {
     title_case_word(&raw.trim().replace(['_', '-'], " ").to_ascii_lowercase())
 }
 
-/// What kind of device a Thing is, from the schemas it speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceKind {
-    Alarm,
-    Printer,
-    Vacuum,
-    Valve,
-    Irrigation,
-    Media,
-    Camera,
-    Thermostat,
-    Lock,
-    GarageDoor,
-    Cover,
-    Blind,
-    Fan,
-    Light,
-    Outlet,
-    Switch,
-    Sensor,
-    Other,
-}
+pub use wrath_traits::{DeviceKind, thermostat_fields::RangeKeys};
+use wrath_traits::thermostat_fields as thermostat;
 
 /// Classifies a device. The most specific surface wins: a panel that also emits `switch@1` for
 /// its siren is still an alarm.
@@ -128,7 +108,7 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
         return DeviceKind::Irrigation;
     }
     if f.has("media_player@1") || f.has("tv@1") {
-        return DeviceKind::Media;
+        return DeviceKind::MediaPlayer;
     }
     if f.has("camera.status@1")
         || f.has("camera.snapshot@1")
@@ -320,25 +300,6 @@ impl ThermoMode {
             "cool" => Some(Self::Cool),
             "auto" | "heat_cool" | "heatcool" | "heat-cool" => Some(Self::Auto),
             _ => None,
-        }
-    }
-}
-
-/// Which pair of keys carries a dual setpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RangeKeys {
-    /// `heat_celsius` / `cool_celsius` (cloud thermostats).
-    #[default]
-    HeatCool,
-    /// `heating_threshold_celsius` / `cooling_threshold_celsius` (HomeKit accessories).
-    Thresholds,
-}
-
-impl RangeKeys {
-    pub fn keys(self) -> (&'static str, &'static str) {
-        match self {
-            Self::HeatCool => ("heat_celsius", "cool_celsius"),
-            Self::Thresholds => ("heating_threshold_celsius", "cooling_threshold_celsius"),
         }
     }
 }
@@ -908,7 +869,7 @@ fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
             })
         }
         DeviceKind::Thermostat => Detail::Thermostat(thermostat_view(f)),
-        DeviceKind::Media => Detail::Media(media_view(f)),
+        DeviceKind::MediaPlayer => Detail::Media(media_view(f)),
         DeviceKind::Vacuum => {
             let v = f.get("vacuum@1");
             Detail::Vacuum(VacuumView {
@@ -1029,22 +990,16 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
         "fan" => "Fan only".to_owned(),
         other => humanize_word(other),
     });
-    let current_c = f64_at(v, "current_celsius")
-        .or_else(|| f64_at(v, "current_temp"))
+    let current_c = v.and_then(|payload| thermostat::CURRENT.read_f64(payload))
         .or_else(|| f64_at(f.get("temperature@1"), "celsius"));
     let humidity = f64_at(v, "humidity")
         .or_else(|| f64_at(v, "humidity_percent"))
         .or_else(|| f64_at(f.get("humidity@1"), "percent"));
-    let (range, range_keys) = match (f64_at(v, "heat_celsius"), f64_at(v, "cool_celsius")) {
-        (Some(h), Some(c)) => (Some((h, c)), RangeKeys::HeatCool),
-        _ => match (
-            f64_at(v, "heating_threshold_celsius"),
-            f64_at(v, "cooling_threshold_celsius"),
-        ) {
-            (Some(h), Some(c)) => (Some((h, c)), RangeKeys::Thresholds),
-            _ => (None, RangeKeys::HeatCool),
-        },
-    };
+    let range_keys = v.and_then(RangeKeys::reported).unwrap_or_default();
+    let range = v.and_then(|payload| {
+        let (heat, cool) = range_keys.keys();
+        Some((payload.get(heat)?.as_f64()?, payload.get(cool)?.as_f64()?))
+    });
     // A heat-only or cool-only thermostat with a range still reports the active side as its
     // target; when it does not, the side that matches the mode stands in.
     let side = match (mode, range) {
@@ -1052,9 +1007,7 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
         (Some(ThermoMode::Cool), Some((_, c))) => Some(c),
         _ => None,
     };
-    let target_c = f64_at(v, "target_celsius")
-        .or_else(|| f64_at(v, "target_temp"))
-        .or(side);
+    let target_c = v.and_then(|payload| thermostat::TARGET.read_f64(payload)).or(side);
     ThermostatView {
         eco: bool_at(v, "eco"),
         fan_timer_mode: match str_at(v, "fan_timer_mode") {

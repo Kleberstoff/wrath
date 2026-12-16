@@ -462,7 +462,7 @@ mod tests {
             DeviceKind::Vacuum,
             DeviceKind::Valve,
             DeviceKind::Irrigation,
-            DeviceKind::Media,
+            DeviceKind::MediaPlayer,
             DeviceKind::Camera,
             DeviceKind::Thermostat,
             DeviceKind::Lock,

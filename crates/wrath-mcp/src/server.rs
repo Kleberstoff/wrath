@@ -352,6 +352,14 @@ fn echo(text: &str) -> String {
     shown
 }
 
+impl Drop for SessionEvents {
+    fn drop(&mut self) {
+        if let Some(hub) = self.pump.get() {
+            hub.stop();
+        }
+    }
+}
+
 impl Drop for McpServer {
     fn drop(&mut self) {
         if let Some(hub) = self.raw_pump.get() { hub.stop(); }
@@ -526,7 +534,7 @@ impl McpServer {
                     };
                     // Requests are tracked, and cancellations acted on, in the order they were
                     // read: a cancellation always finds the request sent before it.
-                    let prepared = self.prepare(message, Some(&events));
+                    let prepared = self.prepare(message, Some(&events)).await;
 
                     // Reap completed tasks without blocking the reader loop.
                     while tasks.try_join_next().is_some() {}
@@ -562,9 +570,9 @@ impl McpServer {
 
     /// Reads one line's message: a request, a notification or a batch of them. Requests are
     /// tracked so a client can cancel them, and a cancellation is acted on at once.
-    fn prepare(&self, message: Value, events: Option<impl Into<EventSource>>) -> Prepared {
+    async fn prepare(&self, message: Value, events: Option<impl Into<EventSource>>) -> Prepared {
         let events = events.map(Into::into);
-        let one = |message: Value| {
+        let one = async |message: Value| {
             let incoming = Incoming::read(message);
             let cancel = match &incoming {
                 Incoming::Call { id: Some(id), method, .. } if method != "initialize" => {
@@ -574,7 +582,7 @@ impl McpServer {
                     if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
                         self.cancels.cancel(id);
                         if let Some(hub) = events.as_ref().and_then(EventSource::active) {
-                            hub.cancel_stream(id);
+                            hub.cancel_stream(id).await;
                         }
                     }
                     None
@@ -585,9 +593,15 @@ impl McpServer {
         };
         match message {
             Value::Array(members) if members.is_empty() => Prepared::EmptyBatch,
-            Value::Array(members) => Prepared::Batch(members.into_iter().map(one).collect()),
+            Value::Array(members) => {
+                let mut prepared = Vec::with_capacity(members.len());
+                for member in members {
+                    prepared.push(one(member).await);
+                }
+                Prepared::Batch(prepared)
+            }
             single => {
-                let (incoming, cancel) = one(single);
+                let (incoming, cancel) = one(single).await;
                 Prepared::One(incoming, cancel)
             }
         }
@@ -649,7 +663,7 @@ impl McpServer {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return Some(JsonRpcResponse::err(Value::Null, ERR_PARSE, "The message is not valid JSON.", None));
         };
-        match self.prepare(message, None::<EventSource>) {
+        match self.prepare(message, None::<EventSource>).await {
             Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel, None).await,
             Prepared::EmptyBatch | Prepared::Batch(_) => Some(JsonRpcResponse::err(
                 Value::Null,
@@ -687,7 +701,7 @@ impl McpServer {
                     // happen on the hub).
                     Ok(()) = cancelled => {
                         if let Some(hub) = events.and_then(EventSource::active) {
-                            hub.cancel_stream(&id);
+                            hub.cancel_stream(&id).await;
                         }
                         None
                     }
@@ -803,13 +817,13 @@ impl McpServer {
                 Err(message) => JsonRpcResponse::err(id,ERR_INVALID_PARAMS,message,None),
             },
             "resources/read" => self.handle_resources_read(id, params).await,
-            "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub),
-            "resources/unsubscribe" => self.handle_resources_unsubscribe(id, params, event_hub),
+            "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub).await,
+            "resources/unsubscribe" => self.handle_resources_unsubscribe(id, params, event_hub).await,
             "events/list" => match one_page(&params) {
                 Ok(()) => JsonRpcResponse::ok(id, event_types_list()),
                 Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
             },
-            "events/stream" => return self.handle_events_stream(id, params, event_hub),
+            "events/stream" => return self.handle_events_stream(id, params, event_hub).await,
             other => JsonRpcResponse::err(
                 id,
                 ERR_METHOD_NOT_FOUND,
@@ -877,7 +891,7 @@ impl McpServer {
         )
     }
 
-    fn handle_events_stream(
+    async fn handle_events_stream(
         &self,
         id: Value,
         params: Option<Value>,
@@ -897,7 +911,7 @@ impl McpServer {
                 None,
             ));
         };
-        match hub.register_stream(id.clone(), req) {
+        match hub.register_stream(id.clone(), req).await {
             Ok(()) => DispatchOutcome::Streaming,
             Err((code, message)) => {
                 DispatchOutcome::Reply(JsonRpcResponse::err(id, code, message, None))
@@ -905,7 +919,7 @@ impl McpServer {
         }
     }
 
-    fn handle_resources_subscribe(
+    async fn handle_resources_subscribe(
         &self,
         id: Value,
         params: Option<Value>,
@@ -923,13 +937,13 @@ impl McpServer {
         let Some(hub) = event_hub else {
             return JsonRpcResponse::err(id,ERR_INTERNAL,"Subscriptions require a stdio session.",None);
         };
-        if let Err((code, message)) = hub.subscribe_resource(uri) {
+        if let Err((code, message)) = hub.subscribe_resource(uri).await {
             return JsonRpcResponse::err(id, code, message, None);
         }
         JsonRpcResponse::ok(id, json!({}))
     }
 
-    fn handle_resources_unsubscribe(
+    async fn handle_resources_unsubscribe(
         &self,
         id: Value,
         params: Option<Value>,
@@ -947,7 +961,7 @@ impl McpServer {
         let Some(hub) = event_hub else {
             return JsonRpcResponse::err(id,ERR_INTERNAL,"Subscriptions require a stdio session.",None);
         };
-        hub.unsubscribe_resource(&uri);
+        hub.unsubscribe_resource(uri).await;
         JsonRpcResponse::ok(id, json!({}))
     }
 

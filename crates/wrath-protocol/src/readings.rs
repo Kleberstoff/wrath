@@ -71,21 +71,22 @@ fn render(
         DeviceKind::Light => project_light(facts, &mut projection),
         DeviceKind::Switch | DeviceKind::Outlet => project_switch(facts, &mut projection),
         DeviceKind::Lock => project_lock(facts, &mut projection),
-        DeviceKind::Cover | DeviceKind::GarageDoor => project_cover(facts, &mut projection),
+        DeviceKind::Cover | DeviceKind::GarageDoor | DeviceKind::Blind => project_cover(facts, &mut projection),
         DeviceKind::Thermostat => project_thermostat(facts, &mut projection),
         DeviceKind::Fan => project_fan(facts, &mut projection),
         DeviceKind::MediaPlayer => project_media(facts, &mut projection),
         DeviceKind::Camera => project_camera(facts, &mut projection),
         DeviceKind::Vacuum => project_vacuum(facts, &mut projection),
-        DeviceKind::Valve => project_valve(facts, &mut projection),
+        DeviceKind::Valve | DeviceKind::Irrigation => project_valve(facts, &mut projection),
         DeviceKind::Alarm => project_alarm(facts, &mut projection),
         DeviceKind::Printer => project_printer(facts, &mut projection),
-        DeviceKind::Sensor | DeviceKind::Other => {}
+        DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy | DeviceKind::Other => {}
     }
     project_group(facts, &mut projection);
     project_helpers(facts, &mut projection);
     // Sensors lead with their readings; other kinds only add hazards, power and low battery.
-    let lead = !stateless_button && matches!(kind, DeviceKind::Sensor | DeviceKind::Other);
+    let lead = !stateless_button
+        && matches!(kind, DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy | DeviceKind::Other);
     project_readings(facts, &mut projection, lead);
 
     let offline = reports_offline(facts);
@@ -124,11 +125,24 @@ struct Facts<'a> {
 }
 
 impl<'a> Facts<'a> {
-    fn get(&self, family: &str) -> Option<&'a Map<String, Value>> {
+    fn payload(&self, family: &str) -> Option<&'a Value> {
         match self.source {
-            Source::Snapshot(retained) => retained?.get(family)?.as_object(),
-            Source::Report(name, value) => (name == family).then_some(value)?.as_object(),
+            Source::Snapshot(retained) => retained?.get(family),
+            Source::Report(name, value) => (name == family).then_some(value),
         }
+    }
+
+    fn get(&self, family: &str) -> Option<&'a Map<String, Value>> {
+        self.payload(family)?.as_object()
+    }
+
+    fn temperature(&mut self, family: &str, field: crate::traits::FieldSpec) -> Option<f64> {
+        let payload = self.payload(family)?;
+        let (key, number) = field.read(payload, Value::as_f64)?;
+        if let Some(fields) = self.fields.as_mut() {
+            fields.insert(key.into(), payload[key].clone());
+        }
+        Some(number)
     }
 
     fn read<T>(
@@ -199,7 +213,9 @@ fn number_text(value: f64) -> String {
 pub fn display_summary(device: &crate::Device, temperature: impl FnOnce(f64) -> String) -> String {
     let fields: &[&str] = match device.kind {
         DeviceKind::Thermostat => &["target_celsius", "current_celsius"],
-        DeviceKind::Sensor | DeviceKind::Other => &["temperature_celsius"],
+        DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy | DeviceKind::Other => {
+            &["temperature_celsius"]
+        }
         _ => &[],
     };
     let Some(celsius) = fields.iter().find_map(|key| device.state.get(*key)?.as_f64()) else {
@@ -587,18 +603,18 @@ fn project_thermostat(facts: &mut Facts<'_>, p: &mut Projection) {
     let family = ["thermostat", "heater_cooler", "climate.state"]
         .into_iter()
         .find(|family| facts.get(family).is_some());
-    let target = family.and_then(|f| {
-        facts
-            .num(f, "target_celsius")
-            .or_else(|| facts.num(f, "target_temp"))
-    });
+    use crate::traits::thermostat_fields as thermostat;
+    let target = family.and_then(|f| facts.temperature(f, thermostat::TARGET));
     let current = family
-        .and_then(|f| {
-            facts
-                .num(f, "current_celsius")
-                .or_else(|| facts.num(f, "current_temp"))
-        })
+        .and_then(|f| facts.temperature(f, thermostat::CURRENT))
         .or_else(|| facts.num("temperature", "celsius"));
+    if let Some(f) = family {
+        for field in [thermostat::HEAT, thermostat::COOL] {
+            if let Some(value) = facts.temperature(f, field) {
+                p.set(field.canonical, value);
+            }
+        }
+    }
     let mode = family.and_then(|f| {
         facts
             .str(f, "mode")
@@ -988,6 +1004,21 @@ fn reports_offline(facts: &mut Facts<'_>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn thermostat_preserves_observed_keys_and_projects_canonical_setpoints() {
+        let kind = DeviceKind::Thermostat;
+        let retained = seed(kind, BTreeMap::from([("thermostat".into(), json!({
+            "target_celsius":22.0,"target_temp":15.0,"current_temp":21.0,
+            "heat_celsius":18.5,"cooling_threshold_celsius":25.0
+        }))]));
+        assert!(retained["thermostat"].get("target_temp").is_none());
+        assert_eq!(retained["thermostat"]["current_temp"], 21.0);
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.state["target_celsius"], 22.0);
+        assert_eq!(reading.state["heat_setpoint_celsius"], 18.5);
+        assert_eq!(reading.state["cool_setpoint_celsius"], 25.0);
+    }
 
     #[test]
     fn energy_device_seeds_only_display_fields_and_preserves_price_intervals() {
