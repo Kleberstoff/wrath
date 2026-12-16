@@ -355,6 +355,16 @@ async fn lan_hvac_converts_venstar_setpoints_and_preserves_schedule() {
         .await
         .unwrap();
     assert_eq!(answer.payload["heat_setpoint_celsius"], 21.94);
+    for request in [
+        json!({"heat_celsius":22}),
+        json!({"heat_setpoint_celsius":22,"cool_celsius":25}),
+    ] {
+        let reply = hub
+            .request(path, hub::schema("thermostat@1"), request)
+            .await
+            .unwrap();
+        assert_eq!(reply.payload["heat_setpoint_celsius"], 21.94);
+    }
     hub.shutdown();
 }
 
@@ -579,7 +589,15 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
     let key = "0123456789abcdef";
     let server = tokio::spawn(async move {
         let aes = aes::Aes128::new_from_slice(key.as_bytes()).unwrap();
-        for (cmd, on) in [(10u32, false), (7, true), (10, true)] {
+        for (cmd, on, rgb) in [
+            (10u32, false, "ffffff"),
+            (7, true, "ffffff"),
+            (10, true, "ffffff"),
+            (7, true, "002aff"),
+            (10, true, "002aff"),
+            (7, true, "eb0010"),
+            (10, true, "eb0010"),
+        ] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut header = [0; 16];
             stream.read_exact(&mut header).await.unwrap();
@@ -602,9 +620,14 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
             let request: Value = serde_json::from_slice(&clear).unwrap();
             assert_eq!(request["devId"], "test");
             if cmd == 7 {
-                assert_eq!(request["dps"], json!({"5":true}));
+                let expected = if rgb == "ffffff" {
+                    json!({"5":true})
+                } else {
+                    json!({"7":rgb})
+                };
+                assert_eq!(request["dps"], expected);
             }
-            let payload = json!({"data":{"dps":{"5":on}}}).to_string();
+            let payload = json!({"data":{"dps":{"5":on,"6":101,"7":rgb}}}).to_string();
             let encrypted = aes
                 .clone()
                 .encrypt_padded_vec_mut::<Pkcs7>(payload.as_bytes());
@@ -617,7 +640,7 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
     });
     let source = script_source("tuya").replace("port: 6668", &format!("port: {port}"));
     let hub = mount_script(&source, vault_broker("tuya",&[("local_key",key)]),
-        json!({"devices":[{"name":"Plug","host":"127.0.0.1","device_id":"test","dp_map":r#"{"bindings":[{"dp":5,"surface":"switch"}]}"#}]})).await;
+        json!({"devices":[{"name":"Plug","host":"127.0.0.1","device_id":"test","dp_map":r#"{"bindings":[{"dp":6,"surface":"brightness"},{"dp":5,"surface":"switch"},{"dp":7,"surface":"color"}]}"#}]})).await;
     let path = "/tuya/plug-channel0";
     assert_eq!(first_fact(&hub, path, "switch@1").await["on"], false);
     let answer = hub
@@ -625,6 +648,16 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
         .await
         .unwrap();
     assert_eq!(answer.payload["on"], true);
+    for (payload, red) in [
+        (json!({"r":0,"g":42,"b":255}), 0),
+        (json!({"hex":"#EB0010"}), 235),
+    ] {
+        let answer = hub
+            .request(path, hub::schema("color@1"), payload)
+            .await
+            .unwrap();
+        assert_eq!(answer.payload["r"], red, "{answer:?}");
+    }
     server.await.unwrap();
     hub.shutdown();
 }
@@ -3843,6 +3876,266 @@ async fn declared_media_players_stay_mounted_when_the_first_snapshot_fails() {
 }
 
 #[tokio::test]
+async fn wiz_bounds_light_readings_and_confirms_the_wire_level() {
+    let source = script_source("wiz")
+        + r#"
+        let state = true, dimming = 150, pending;
+        ctx.udp.broadcast = async () => { pending = { result: { mac: "abc", moduleName: "RGB" } }; };
+        ctx.udp.send = async ({ bytes }) => {
+            const cmd = JSON.parse(bytes);
+            if (cmd.method === "setPilot") {
+                state = cmd.params.state;
+                if (state) dimming = cmd.params.dimming;
+                else if ("dimming" in cmd.params) throw Error("expected off");
+            } else if (cmd.method === "getPilot") {
+                pending = { method:"getPilot", result:{ state, dimming, temp:25000, r:500, g:-1, b:0 } };
+            }
+        };
+        ctx.udp.recv = async () => {
+            if (!pending) throw Error("timeout");
+            const bytes = new TextEncoder().encode(JSON.stringify(pending));
+            pending = null;
+            return { host:"127.0.0.1", bytes };
+        };
+    "#;
+    let hub = mount_script(&source, vault_broker("wiz", &[]), json!({})).await;
+    let path = "/wiz/light-abc";
+    assert_eq!(first_fact(&hub, path, "switch@1").await["on"], true);
+    assert_eq!(first_fact(&hub, path, "brightness@1").await["level"], 1);
+    assert_eq!(
+        first_fact(&hub, path, "color_temp@1").await["kelvin"],
+        20000
+    );
+    assert_eq!(
+        first_fact(&hub, path, "color@1").await,
+        json!({"hue":0,"saturation":1})
+    );
+    for (level, expected) in [(0.01, json!(0.1)), (0.0, json!(0))] {
+        let reply = hub
+            .request(path, hub::schema("brightness@1"), json!({"level":level}))
+            .await
+            .unwrap();
+        assert_eq!(reply.payload, json!({"level":expected}));
+    }
+    assert_eq!(first_fact(&hub, path, "switch@1").await["on"], false);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn shelly_skips_invalid_components_without_losing_valid_measurements() {
+    let hub = mock_api("shelly", &[("GET /rpc/Shelly.GetStatus", json!({
+        "sys":{"mac":"abc"}, "light:0":{"output":1, "brightness":130, "apower":"err", "aenergy":{"total":4200}},
+        "cover:1":{"state":"stopped","current_pos":-1,"apower":1,"aenergy":{"total":-100}},
+        "cover:2":{"state":false,"current_pos":45},
+    }))], json!({"devices":[{"host":"127.0.0.1","name":"Lights"}]})).await;
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-light0", "brightness@1").await["level"],
+        1
+    );
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-light0", "energy@1").await["kwh"],
+        4.2
+    );
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-cover1", "cover@1").await,
+        json!({"state":"stopped"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-cover2", "cover@1").await,
+        json!({"position":0.45})
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn govee_probes_the_sighted_host_without_broadcast_and_bounds_each_reading() {
+    let source = script_source("govee")
+        + r#"
+        let pending, seen = false, on = 0;
+        const next = ctx.bus.nextCommand;
+        ctx.bus.nextCommand = async wait => {
+            if (seen) return next(wait);
+            seen = true;
+            return {schema:"discovery.found@1", payload:{fingerprint:"device",addresses:["::1","127.0.0.1"]}};
+        };
+        ctx.udp.broadcast = async () => { throw Error("blocked"); };
+        ctx.udp.send = async ({host, bytes}) => {
+            if (host !== "127.0.0.1") throw Error("wrong target");
+            const {cmd,data} = JSON.parse(bytes).msg;
+            if (cmd === "turn") { on = data.value; return; }
+            pending = {msg:{cmd,data:cmd === "scan" ? {device:"abc",sku:"lamp"} :
+                {onOff:on, brightness:150, colorTemInKelvin:on ? 24000 : 0, color:{r:-1,g:300,b:0}}}};
+        };
+        ctx.udp.recv = async () => {
+            if (!pending) throw Error("timeout");
+            const bytes = new TextEncoder().encode(JSON.stringify(pending));
+            pending = null;
+            return {host:"127.0.0.1", bytes};
+        };
+    "#;
+    let hub = mount_script(&source, vault_broker("govee", &[]), json!({})).await;
+    let path = "/govee/lamp-abc";
+    assert_eq!(first_fact(&hub, path, "brightness@1").await["level"], 1);
+    assert_eq!(
+        first_fact(&hub, path, "color@1").await,
+        json!({"hue":120,"saturation":1})
+    );
+    let answer = hub
+        .request(path, hub::schema("switch@1"), json!({"on":true}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload["on"], true);
+    assert_eq!(
+        first_fact(&hub, path, "color_temp@1").await["kelvin"],
+        20000
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn govee_cloud_mounts_tunable_white_without_rgb() {
+    let hub = mock_api("govee-cloud", &[
+        ("GET /router/api/v1/user/devices", json!({"data":[{"device":"lamp","sku":"light",
+            "capabilities":[{"instance":"brightness"},{"instance":"colorTemperatureK"}]}]})),
+        ("POST /router/api/v1/device/state", json!({"payload":{"capabilities":[
+            {"instance":"brightness","state":{"value":50}},{"instance":"colorTemperatureK","state":{"value":3000}}]}})),
+    ], json!({})).await;
+    assert_eq!(
+        first_fact(&hub, "/govee-cloud/lamp", "color_temp@1").await["kelvin"],
+        3000
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn notification_paths_are_stable_and_keep_the_display_name() {
+    let long = "a".repeat(200);
+    let names = [format!("{long} !"), format!("{long} ?")];
+    let mut paths = Vec::new();
+    for order in [[0, 1], [1, 0]] {
+        let source = script_source("notify")
+            + r#"
+            const mount = ctx.bus.mount;
+            ctx.bus.mount = async record => {
+                if (record.name === "bad") throw Error("failed mount");
+                return mount(record);
+            };
+        "#;
+        let hub = mount_script(
+            &source,
+            vault_broker("notify", &[]),
+            json!({"channels":[
+                {"name":"bad","kind":"mock"},
+                {"name":names[order[0]],"kind":"mock"}, {"name":names[order[1]],"kind":"mock"}
+            ]}),
+        )
+        .await;
+        for index in order {
+            let fact = hub
+                .next_fact_matching("/notify/channels/**", hub::schema("name@1"), WAIT)
+                .await
+                .unwrap();
+            assert_eq!(fact.payload["name"], names[index]);
+            let path = fact.path.as_str();
+            assert!(path.rsplit('/').next().unwrap().len() <= 64);
+            paths.push(path.to_owned());
+        }
+        hub.shutdown();
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(paths[0], paths[3]);
+    assert_eq!(paths[1], paths[2]);
+}
+
+#[tokio::test]
+async fn tv_media_commands_require_matching_readback_on_both_protocols() {
+    let source = script_source("tv")
+        + r#"
+        let volume = 24, mute = false, title = "One", state = "playing", inputId = "";
+        const remote = ["Play", "Pause", "Stop", "Next", "Prev"];
+        ctx.http.fetch = async r => {
+            const text = value => ({ok:true,text:value});
+            const reply = value => ({ok:true,json:()=>({result:[value]})});
+            switch (r.path) {
+                case "/query/device-info": return text("<device-info><power-mode>PowerOn</power-mode></device-info>");
+                case "/query/apps": return text("");
+                case "/query/active-app": return text('<app id="'+inputId+'">Source</app>');
+                case "/launch/tvinput.hdmi1": inputId = "tvinput.hdmi1"; break;
+                case "/query/audio-device": return text("<volume>"+volume+"</volume><mute>"+mute+"</mute>");
+                case "/query/media-player":
+                    return text('<player state="'+(state==="playing"?"play":state==="paused"?"pause":"stop")+'"><title>'+title+'</title></player>');
+                case "/keypress/VolumeUp": volume++; break;
+                case "/keypress/VolumeDown": volume--; break;
+                case "/keypress/VolumeMute": mute = !mute; break;
+                case "/keypress/Back": state = "idle"; break;
+                case "/keypress/Play": state = state === "playing" ? "paused" : "playing"; break;
+                case "/keypress/Fwd": title = "Two"; break;
+                case "/keypress/Rev": title = "One"; break;
+                case "/sony/IRCC": {
+                    const n = remote.findIndex((_, i) => r.body.includes("<IRCCCode>AAA"+i+"</IRCCCode>"));
+                    if (n < 0 || !r.headers.SOAPAction) throw Error("invalid code");
+                    if (n < 3) state = ["playing","paused","idle"][n];
+                    else title = n === 3 ? "Two" : "One";
+                    break;
+                }
+                default:
+                    switch (r.body.method) {
+                        case "getPowerStatus": return reply({status:"active"});
+                        case "getRemoteControllerInfo": return {ok:true,json:()=>({result:[{},remote.map((name,i)=>({name,value:"AAA"+i}))]})};
+                        case "getVolumeInformation": return reply([{target:"speaker",volume,mute}]);
+                        case "setAudioVolume": volume = Number(r.body.params[0].volume); return reply({});
+                        case "setAudioMute": mute = r.body.params[0].status; return reply({});
+                        case "getPlayingContentInfo": return reply({title,state,uri:inputId});
+                        case "setPlayContent": inputId = r.body.params[0].uri; return reply({});
+                        case "getContentList": return reply([]);
+                        default: throw Error("unexpected request");
+                    }
+            }
+            if (r.method !== "POST") throw Error("expected POST");
+            return text("");
+        };
+    "#;
+    for brand in ["roku", "bravia"] {
+        let hub = mount_script(
+            &source,
+            vault_broker("tv", &[]),
+            json!({"devices":[{"name":"Screen","host":"127.0.0.1","brand":brand}]}),
+        )
+        .await;
+        let path = "/tv/tvs/screen";
+        assert_eq!(
+            first_fact(&hub, path, "media_player@1").await["volume"],
+            0.24
+        );
+        for payload in [
+            json!({"action":"set_volume","volume":0.58}),
+            json!({"action":"select_source","source":if brand == "roku" { "tvinput.hdmi1" } else { "extInput:hdmi?port=1" }}),
+            json!({"action":"set_volume","volume":0.24}),
+            json!({"action":"mute"}),
+            json!({"action":"mute"}),
+            json!({"action":"unmute"}),
+            json!({"action":"next"}),
+            json!({"action":"previous"}),
+            json!({"action":"pause"}),
+            json!({"action":"play"}),
+            json!({"action":"stop"}),
+        ] {
+            let reply = hub
+                .request(path, hub::schema("media_player@1"), payload.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                reply.schema,
+                hub::schema("media_player@1"),
+                "{brand} {payload}: {}",
+                reply.payload
+            );
+        }
+        hub.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn bundled_tv_encodes_roku_keypress_and_reports_the_new_app() {
     let source = script_source("tv")
         + r#"
@@ -3871,6 +4164,16 @@ async fn bundled_tv_encodes_roku_keypress_and_reports_the_new_app() {
     );
     let state = first_fact(&hub, path, "tv@1").await;
     assert_eq!(state["inputs"][0]["input_name"], "HDMI");
+    let unsupported = hub
+        .request(
+            path,
+            hub::schema("media_player@1"),
+            json!({"action":"mute"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsupported.schema, hub::schema("adapter.error@1"));
+    assert_eq!(unsupported.payload["code"], "unsupported_capability");
     let reply = hub
         .request(
             path,
