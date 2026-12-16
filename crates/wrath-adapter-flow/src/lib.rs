@@ -25,7 +25,7 @@ pub mod timing;
 pub mod toggle;
 pub mod zone;
 
-use wrath_adapter_sdk::wrath_core::answer::Refusal;
+use wrath_adapter_sdk::wrath_core::{answer::Refusal, safety::Admission};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1021,8 +1021,8 @@ impl FlowEngineAdapter {
     /// overwrite another principal's Scene).
     fn is_untainted_root(&self, req: &Event) -> bool {
         self.is_owner(&req.emitter)
-            && !req.provenance.llm_derived
-            && !req.provenance.tainted_by_external
+            && !req.provenance().llm_derived
+            && !req.provenance().tainted_by_external
     }
 
     /// Enforces a scoped manager's READ scope over a Scene capture target: it must be
@@ -1035,7 +1035,7 @@ impl FlowEngineAdapter {
 
     /// May see routines and scenes and activate a scene, though not manage them.
     fn is_scene_user(&self, req: &Event) -> bool {
-        !req.provenance.tainted_by_external && self.config.scene_users.holds(&req.emitter)
+        !req.provenance().tainted_by_external && self.config.scene_users.holds(&req.emitter)
     }
 
     fn authorize_scene_read(&self, req: &Event, target: &GrantTarget) -> Result<(), String> {
@@ -1244,7 +1244,7 @@ impl FlowEngineAdapter {
         };
         for entry in entries.iter_mut() {
             // The capturing request's provenance travels with every captured entry.
-            entry.provenance = entry.provenance.merge_parent(&req.provenance);
+            entry.provenance = entry.provenance.merge_parent(&req.provenance());
         }
 
         let scene = SceneSpec {
@@ -1253,7 +1253,7 @@ impl FlowEngineAdapter {
             entries,
             captured_at: Some(chrono::Utc::now()),
             captured_by: Some(req.emitter.clone()),
-            capture_provenance: req.provenance,
+            capture_provenance: req.provenance(),
         };
         if explicit {
             if let Err(message) = self.check_scene_settings(ctx, &session, req, &scene, &known_schemas) {
@@ -1515,7 +1515,7 @@ impl FlowEngineAdapter {
         spec: &FlowSpec,
         existing: Option<&RunningFlow>,
     ) -> Result<(), String> {
-        let is_tainted = req.provenance.llm_derived || req.provenance.tainted_by_external;
+        let is_tainted = req.provenance().llm_derived || req.provenance().tainted_by_external;
 
         if self.is_owner(&req.emitter) {
             if is_tainted {
@@ -1566,7 +1566,7 @@ impl FlowEngineAdapter {
         req: &Event,
         existing: Option<&RunningFlow>,
     ) -> Result<(), String> {
-        let is_tainted = req.provenance.llm_derived || req.provenance.tainted_by_external;
+        let is_tainted = req.provenance().llm_derived || req.provenance().tainted_by_external;
 
         if self.is_owner(&req.emitter) {
             if is_tainted {
@@ -1608,7 +1608,7 @@ impl FlowEngineAdapter {
     /// Fail-closed authorization for read-only and side-effect-free management requests
     /// (`flow.list`, `scene.list`, `flow.simulate`).
     fn authorize_management(&self, req: &Event, action: &str) -> Result<(), String> {
-        let is_tainted = req.provenance.llm_derived || req.provenance.tainted_by_external;
+        let is_tainted = req.provenance().llm_derived || req.provenance().tainted_by_external;
         if self.is_owner(&req.emitter) {
             if is_tainted {
                 return Err(format!(
@@ -2203,7 +2203,7 @@ fn emit_script_run_fact(
         ctx.principal().clone(),
         Origin::Adapter,
     );
-    event.provenance = event.provenance.merge_parent(&outcome.provenance);
+    event.inherit_taint(&outcome.provenance);
     let _ = ctx.emit(event);
 }
 
@@ -2812,7 +2812,7 @@ async fn run_flow_loop(
                                     record: !by_hand,
                                     due: run.due,
                                     payload: Value::Object(serde_json::Map::new()),
-                                    provenance: run.request.provenance,
+                                    provenance: run.request.provenance(),
                                     remaining_steps: Vec::new(),
                                 },
                             );
@@ -2832,7 +2832,7 @@ async fn run_flow_loop(
                                 by_hand,
                                 &Value::Object(serde_json::Map::new()),
                                 install_provenance,
-                                run.request.provenance,
+                                run.request.provenance(),
                                 (!by_hand).then(|| RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: run.request.id }),
                             );
                             if !by_hand {
@@ -2889,7 +2889,7 @@ async fn run_flow_loop(
                     &mut state,
                     &incoming,
                     incoming.payload.clone(),
-                    incoming.provenance,
+                    incoming.provenance(),
                     now,
                     &shared.zone,
                 );
@@ -3720,7 +3720,7 @@ impl Adapter for FlowEngineAdapter {
                                                 shared.clone(),
                                                 parsed.spec,
                                                 req.emitter.clone(),
-                                                req.provenance,
+                                                req.provenance(),
                                                 carried,
                                             );
                                             tracing::debug!(
@@ -3843,7 +3843,7 @@ impl Adapter for FlowEngineAdapter {
                             Ok(()) => {
                                 // The detail resource uses this same list. Neither it nor
                                 // the last-run summary may name an out-of-scope routine.
-                                let scoped = req.provenance.llm_derived && self.config.household.is_some();
+                                let scoped = req.provenance().llm_derived && self.config.household.is_some();
                                 let access = scoped.then(||self.replay_access(&ctx,&req)).flatten();
                                 let world = SimulationWorld {
                                     states: Vec::new(),
@@ -4247,7 +4247,7 @@ fn activation_events(ctx: &AdapterContext, scene: &SceneSpec, req: &Event, deadl
             req,
             ctx.principal(),
             &resolve,
-            &[req.provenance],
+            &[req.provenance()],
             deadline_ms,
         );
         (session, plan)
@@ -4268,14 +4268,14 @@ fn preview_scene(ctx: &AdapterContext, req: &Event, scene: &SceneSpec, deadline_
     let mut remaining = batch.activation.rate_remaining.map(|n| n.saturating_sub(1));
     for (event, result) in plan.events.iter().zip(batch.children) {
         let reason = match result {
-            Ok(step) => match step.admission(false) {
-                Ok(false) => {
+            Ok(step) => match step.admit(false) {
+                Ok(Admission::Dispatch) => {
                     remaining = step.rate_remaining.map(|n| n.saturating_sub(1)).or(remaining);
                     would_apply.push(serde_json::json!({"path":event.path,"schema":event.schema,"payload":event.payload}));
                     continue;
                 }
-                Ok(true) if protected::already_done(ctx,event) => serde_json::json!({"reason":"already_set"}),
-                Ok(true) => serde_json::json!({"reason":"approval_required"}),
+                Ok(Admission::AwaitApproval) if protected::already_done(ctx,event) => serde_json::json!({"reason":"already_set"}),
+                Ok(Admission::AwaitApproval) => serde_json::json!({"reason":"approval_required"}),
                 Err(why) => serde_json::json!(why),
             },
             Err(_) => serde_json::json!(PolicyRefusal::PolicyUnavailable),
