@@ -141,8 +141,72 @@ fn phone_controls_have_room_for_a_finger() {
         rt.frame(3.0 / 60.0);
         for key in keys {
             let [x, _, w, h] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
-            assert!(w >= 36.0 && h >= 36.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
+            assert!(w >= 36.0 && h >= 44.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
         }
+    }
+}
+
+#[test]
+fn phone_activity_replaces_the_list_and_close_returns_to_it() {
+    for width in [360.0, 390.0] {
+        let mut rt = render_scene("narrow-activity-dark");
+        rt.set_viewport((width, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        let id = rt.state.filtered_events()[0].id.clone();
+        let (x, y) = rt.find(&format!("tl-row-{id}")).expect("first event");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("timeline-list").is_none());
+        let [x, _, w, _] = rt.presented("trace-inspector").expect("event details").0;
+        assert_eq!((x, w), (0.0, width));
+        let [x, y, w, h] = rt.presented("why-close").expect("close button").0;
+        assert!(x >= 0.0 && x + w <= width && w >= 44.0 && h >= 44.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(4.0 / 60.0);
+        assert!(rt.state.selected_event_id.is_none());
+        assert!(rt.find("timeline-list").is_some());
+    }
+}
+
+#[test]
+fn phone_filters_and_settings_fit_the_minimum_window() {
+    use crate::devices::format::TempUnit;
+    use crate::state::{EventFilter, SystemTab};
+
+    let check = |scene: &str, keys: Vec<String>| {
+        let mut rt = render_scene(scene);
+        rt.set_viewport((360.0, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        for key in keys {
+            let [x, _, w, h] = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}")).0;
+            assert!(x >= 0.0 && x + w <= 360.0 && h >= 44.0, "{key}: x={x}, size={w}x{h}");
+        }
+    };
+    check("narrow-activity-dark", EventFilter::ALL.into_iter()
+        .map(|f| format!("tl-filter-{}", f.label())).collect());
+    check("narrow-settings-dark", SystemTab::ALL.into_iter()
+        .map(|tab| format!("settings-tab-{}", tab.label()))
+        .chain(TempUnit::ALL.into_iter().map(|unit| format!("temp-unit-{}", unit.key()))).collect());
+    check("narrow-integrations-picker-dark", vec!["picker-back".into()]);
+}
+
+#[test]
+fn connect_reserves_scroll_space_only_for_the_covered_part_of_the_window() {
+    let mut rt = render_scene("narrow-connect-light");
+    rt.state.connect.visible_height = Some(440.0);
+    rt.invalidate();
+    for height in [844.0, 440.0] {
+        rt.set_viewport((390.0, height), 2.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        let [_, top, _, _] = rt.presented("connect-scroll").unwrap().0;
+        assert!(rt.presented("connect-form").unwrap().0[1] >= top);
+        let inset = rt.presented("connect-bottom-inset").unwrap().0;
+        assert_eq!(inset[3], height - 440.0 + 48.0);
+        let demo = rt.presented("connect-demo").unwrap().0;
+        assert!(demo[1] + demo[3] <= inset[1] + 0.5);
     }
 }
 
@@ -220,6 +284,31 @@ fn every_narrow_page_lines_up_with_its_header() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn only_a_current_empty_routine_list_invites_setup() {
+    let mut rt = render_scene("routines-list-dark");
+    rt.state.flows.clear();
+    rt.state.routines_status = None;
+    rt.state.routines_live = false;
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("routines-empty").is_none());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Loading from your hub")));
+
+    rt.state.routines_live = true;
+    rt.invalidate();
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("routines-empty").is_some());
+
+    rt.state.connection = offline().connection;
+    rt.invalidate();
+    rt.frame(4.0 / 60.0);
+    assert!(rt.find("routines-empty").is_none());
+    assert!(rt.elements().iter().any(|e| {
+        e.text.as_deref() == Some("Routines will load when the hub is back online.")
+    }));
 }
 
 #[test]
@@ -346,6 +435,25 @@ fn maintenance_filters_the_home_and_disappears_when_healthy() {
     assert!(crate::devices::maintenance(&s).names.is_empty());
     s.values.insert((paths::SINK_LEAK.to_owned(), "availability@1".to_owned()), serde_json::json!({"available":false}));
     assert_eq!(crate::devices::maintenance(&s).unavailable, 1);
+}
+
+#[test]
+fn a_failed_camera_request_leaves_refresh_available() {
+    let mut s = demo();
+    crate::connected_demo_scene(&mut s, rune::ColorScheme::Dark);
+    let path = paths::DRIVEWAY.to_owned();
+    s.thing_search = TextEdit::new("Driveway");
+    expand(&mut s, &path);
+    let generation = s.snapshots[&path].generation;
+    update(&mut s, Msg::CameraSnapshotLoaded { path: path.clone(), generation, image: None });
+    let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Couldn't load the snapshot.")));
+    let (x, y) = rt.find(&format!("camera-refresh-{path}")).expect("refresh");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.snapshots[&path].loading);
 }
 
 #[test]

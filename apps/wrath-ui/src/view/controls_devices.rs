@@ -210,7 +210,9 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
             .label(label)
             .center_y()
             .gap(2.0)
-            .padding(2.0)
+            // Four 44 pt touch targets and three 2 pt gaps leave 2 pt in a phone slot.
+            .px(if k.narrow { 1.0 } else { 2.0 })
+            .py(2.0)
             .radius(size / 2.0 + 2.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_muted),
@@ -737,16 +739,19 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let loading = snapshot.is_some_and(|entry| entry.loading)
         || image.is_some_and(|image| !image.is_ready() && image.error().is_none());
     let body = strip(format!("camera-{path}"), "Camera snapshot");
-    let body = if let Some(image) = image.filter(|i| i.size().is_some()) {
+    let frame = image.filter(|i| i.error().is_none() && i.size().is_some());
+    let body = if let Some(image) = frame {
         body.child(el().key(format!("camera-frame-{path}")).w_full().h(176.0).radius(k.radius.md)
             .role("img").label(format!("{} snapshot", s.device_name(&path)))
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fit))
     } else { body };
     let label = if loading { "Loading snapshot…" }
-        else if image.is_some_and(|i| i.size().is_some()) { "Snapshot" }
+        else if frame.is_some() { "Snapshot" }
+        else if snapshot.is_some() { "Couldn't load the snapshot." }
         else { "No snapshot available" };
     body.child(row().w_full().center_y().gap(8.0)
-        .child(text(label).font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
+        .child(text(label).key(format!("camera-status-{path}")).role("status")
+            .font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
         .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.connection.is_demo(),
             move |s, tx| dispatch(s, Msg::RefreshCamera(path.clone()), tx))))
 }
@@ -828,7 +833,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
             .label(a11y)
             .focusable(false)
             .w(56.0)
-            .h(34.0)
+            .h(k.target_size(34.0))
             .radius(10.0)
             .center()
             .fill(if dark { k.c.layer_02 } else { k.c.white })
@@ -850,7 +855,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
     grid = grid.child(
         row()
             .gap(6.0)
-            .child(el().w(56.0).h(34.0).a11y_hidden())
+            .child(el().w(56.0).h(k.target_size(34.0)).a11y_hidden())
             .child(key_cell("0", DeviceMsg::KeypadDigit('0'), "0".to_owned()))
             .child(key_cell("⌫", DeviceMsg::KeypadBackspace, "Delete last digit".to_owned())),
     );
@@ -939,8 +944,8 @@ pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El
                 .role("button")
                 .label("Dismiss message")
                 .focusable(true)
-                .size(22.0, 22.0)
-                .radius(11.0)
+                .size(k.target_size(22.0), k.target_size(22.0))
+                .radius(k.target_size(22.0) / 2.0)
                 .center()
                 .hover(k.c.hover)
                 .on_press_tx(device_msg(DeviceMsg::DismissFailure(path.to_owned())))
@@ -998,7 +1003,7 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                         .child(
                             el().size(22.0, 22.0)
                                 .radius(11.0)
-                                .fill(rune_theme_opencode::scale(scale, false, 9))
+                                .fill(rune_theme_opencode::scale(scale, dark, 9))
                                 .border(if active { 2.0 } else { 1.0 }, if active { k.c.text_base } else { k.c.border_muted })
                                 .a11y_hidden(),
                         );

@@ -19,7 +19,7 @@ use crate::routine_model::TriggerSubject;
 use crate::state::{
     ActionKind, ConditionMode, FlowSummary, MAX_ROUTINE_ACTIONS, MAX_ROUTINE_CONDITIONS, Msg, ProposalChange,
     ProposalClauseKind, ProposalItem, RoutineAction, RoutineCondition, RoutineProposal,
-    RoutineSpec, RoutinesTab, State, TriggerKind, dispatch, format_time_12h,
+    RoutineSpec, RoutinesTab, SessionState, State, TriggerKind, dispatch, format_time_12h,
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{
@@ -104,6 +104,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RefreshRoutines, tx))
                 .build(k)
+                .min_h(k.min_target())
                 .key("routines-refresh-btn"),
         )
         .child(routines_tabs(s, k))
@@ -171,10 +172,14 @@ fn status_strip(s: &State, k: &Kit) -> Option<El> {
         Some("Sample routines and scenes in the demo home")
     } else if s.routines_not_allowed() || (s.routines_live && s.connection.is_connected()) {
         None
-    } else if s.connection.is_connected() {
-        Some("Loading from your hub")
+    } else if matches!(s.connection, SessionState::Offline { .. }) {
+        if s.routines_tab == RoutinesTab::Routines && s.flows.is_empty() {
+            Some("Routines will load when the hub is back online.")
+        } else {
+            Some("The hub is offline. This is the last list it sent.")
+        }
     } else {
-        Some("The hub is offline. This is the last list it sent.")
+        s.routines_status.is_none().then_some("Loading from your hub")
     };
     if source.is_none() && s.routines_status.is_none() {
         return None;
@@ -264,7 +269,8 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     }
 
     if s.flows.is_empty() {
-        if s.routines_not_allowed() {
+        let current = s.connection.is_demo() || (s.routines_live && s.connection.is_connected());
+        if s.routines_not_allowed() || !current {
             // The status line says why there is nothing to show; "none yet" would be a guess.
             return el().key("routines-card");
         }
@@ -414,6 +420,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
                 dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
             })
             .build(k)
+            .min_h(k.min_target())
             // Every row has one: its name says which routine runs.
             .label(format!("Run {} now", flow.name))
             .key(format!("routine-run-{}", flow.id));
@@ -477,6 +484,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
                     );
                 })
                 .build(k)
+                .min_h(k.min_target())
                 .key(format!("routine-switch-{}", flow.id)),
         )
 }
@@ -508,6 +516,7 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::CloseRoutineBuilder, tx))
                 .build(k)
+                .min_h(k.min_target())
                 .key("routine-builder-close"),
         );
 
@@ -517,6 +526,7 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
         .width(None)
         .on_edit(|s: &mut State| &mut s.routine_builder.name)
         .build(k)
+        .min_h(k.min_target())
         .key("routine-name-input");
 
     let blocker = save_blocker(s);
@@ -620,6 +630,7 @@ fn prompt_bar(s: &State, k: &Kit, dark: bool) -> El {
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.routine_builder.prompt)
                                 .build(k)
+                                .min_h(k.min_target())
                                 .key("routine-prompt-input"),
                         ),
                 )
@@ -784,6 +795,7 @@ fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, dra
                     dispatch(s, Msg::DiscardRoutineProposal, tx);
                 })
                 .build(k)
+                .min_h(k.min_target())
                 .key("routine-proposal-discard"),
         );
     // A sentence that was not understood offers nothing to apply, not a button that does nothing.
@@ -1258,6 +1270,7 @@ fn condition_row(s: &State, k: &Kit, dark: bool, index: usize, condition: &Routi
                             dispatch(s, Msg::RemoveRoutineCondition(index), tx);
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key(format!("routine-condition-remove-{index}")),
                 ),
         );
@@ -1585,6 +1598,7 @@ fn action_head(s: &State, k: &Kit, index: usize, action: &RoutineAction, removab
                     dispatch(s, Msg::RemoveRoutineAction(index), tx);
                 })
                 .build(k)
+                .min_h(k.min_target())
                 .key(format!("routine-action-remove-{index}")),
         );
     }
@@ -1856,6 +1870,7 @@ fn notify_control(s: &State, k: &Kit, index: usize) -> El {
             .width(None)
             .on_edit(move |s: &mut State| notify_text_edit(s, index))
             .build(k)
+            .min_h(k.min_target())
             .key(format!("routine-notify-input-{index}")),
     )
 }
@@ -2001,6 +2016,7 @@ fn option_list(
             dispatch(s, Msg::Routine(RoutineMsg::ToggleList(toggle_key.clone())), tx);
         })
         .build(k)
+        .min_h(k.min_target())
         .key(format!("{key}-more"))
     });
 
@@ -2029,7 +2045,7 @@ fn option_row(k: &Kit, option: ListOption) -> El {
         .checked(selected)
         .focusable(true)
         .w_full()
-        .min_h(34.0)
+        .min_h(k.target_size(34.0))
         .px(10.0)
         .py(6.0)
         .center_y()
@@ -2359,6 +2375,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                                 dispatch(s, Msg::Routine(RoutineMsg::CancelDelete), tx);
                             })
                             .build(k)
+                            .min_h(k.min_target())
                             .key("routine-delete-cancel"),
                     )
                     .child(pill_action_button_compact(
@@ -2385,6 +2402,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                 dispatch(s, Msg::Routine(RoutineMsg::ArmDelete), tx);
             })
             .build(k)
+            .min_h(k.min_target())
             .key("routine-delete-btn")
     });
 
@@ -2421,6 +2439,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                                     dispatch(s, Msg::CloseRoutineBuilder, tx);
                                 })
                                 .build(k)
+                                .min_h(k.min_target())
                                 .key("routine-cancel-btn"),
                         )
                         .child(pill_action_button_compact(

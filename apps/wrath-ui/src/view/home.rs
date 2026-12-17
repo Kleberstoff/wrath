@@ -108,6 +108,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                 .width(Some(if narrow { 120.0 } else { 212.0 }))
                 .on_edit(|s: &mut State| &mut s.thing_search)
                 .build(k)
+                .min_h(k.min_target())
                 .key("home-search"),
         );
 
@@ -280,7 +281,7 @@ fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .label(format!("{message} Open integrations"))
             .focusable(true)
             .w_full()
-            .min_h(28.0)
+            .min_h(k.target_size(28.0))
             .px(10.0)
             .ml(-10.0)
             .center_y()
@@ -421,6 +422,7 @@ fn inline_request_banner(
                             dispatch(s, Msg::SelectSection(Section::Requests), tx);
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key("home-req-review-all"),
                 )
                 // Family, a guest or an assistant never answers: they see that it waits.
@@ -558,7 +560,7 @@ fn device_row(
             project_consumer_control(s, k, dark, thing, &name, control_slot_w)
         });
     // An armed lock change renders as a full-width strip beneath the row rather than inside the
-    // fixed control slot: the slot is narrower than the two actions, and clipping a safety
+    // control slot: the slot is narrower than the two actions, and clipping a safety
     // confirmation is never acceptable.
     let confirm = s
         .lock_confirm
@@ -644,10 +646,12 @@ fn device_row(
     let (main, info, slot) = if stacked {
         (col().gap(8.0), col().w_full(), row().w_full())
     } else {
+        // Sliders and steppers set their own width. Cap the slot so compact readouts
+        // and empty controls leave the remaining space to the name and subtitle.
         (
-            row().center_y().justify_between().gap(14.0),
+            row().center_y().gap(if view.operable() { 14.0 } else { 0.0 }),
             col().grow(1.0).min_w(0.0),
-            row().w(control_slot_w).max_w(control_slot_w).min_w(0.0).clip_rounded(0.0),
+            row().max_w(control_slot_w).min_w(0.0).clip_rounded(0.0),
         )
     };
     let info = info.gap(2.0).child(title).children(subtitle.map(|sub| {
@@ -1009,6 +1013,7 @@ fn project_consumer_control(
                 );
             })
             .build(k)
+            .min_h(k.min_target())
             .key(format!("switch-{path}"));
     }
 
@@ -1138,7 +1143,7 @@ fn project_consumer_control(
 ///
 /// A door that stopped part way, reported an obstruction or a fault, or is somewhere unknown
 /// offers both `Open` and `Close`, so it can always be closed from the app. So does one whose
-/// last command failed, once nothing is in flight. In a fixed desktop slot
+/// last command failed, once nothing is in flight. On desktop
 /// the subtitle carries the status to leave space for both buttons.
 fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
     let live = CoverLive::read(s, path);
