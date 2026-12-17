@@ -131,9 +131,9 @@ use tower::limit::ConcurrencyLimitLayer;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::config::{DaemonConfig, SafetyProfile};
+use crate::config::{first_schedule_matching, DaemonConfig, SafetyProfile};
 use crate::ha_readonly::ReadOnlyHaBridgeAdapter;
-use crate::integrations::{IntegrationState, IntegrationStatus};
+use crate::integrations::{IntegrationPhase, IntegrationState, IntegrationStatus};
 use crate::supervise::{
     supervise_integration, IntegrationStatusAdapter, StartAttempt, StartFn, StatusBoard,
 };
@@ -348,22 +348,24 @@ impl RunningDaemon {
     ///
     /// `None` means the bridge Adapter is not enabled.
     pub fn ha_bridge_read_only(&self) -> Option<bool> {
-        self.ha_bridge().map(|startup| startup.read_only)
+        self.ha_bridge().map(|startup| matches!(&*startup, HaBridgeStartup::ReadOnly { .. }))
     }
 
     /// Returns how many outbound Home Assistant commands the read-only wire
     /// firewall has blocked so far (`0` when the bridge is not read-only).
     pub fn ha_bridge_blocked_writes(&self) -> u64 {
-        self.ha_bridge()
-            .and_then(|startup| startup.blocked_writes.as_ref().map(|n| n.load(Ordering::Relaxed)))
-            .unwrap_or(0)
+        match self.ha_bridge().as_deref() {
+            Some(HaBridgeStartup::ReadOnly { blocked_writes, .. }) => blocked_writes.load(Ordering::Relaxed),
+            Some(HaBridgeStartup::ReadWrite) | None => 0,
+        }
     }
 
-    /// Returns the last observed Home Assistant bridge status, if it booted.
+    /// Returns the last observed status of the read-only Home Assistant bridge.
     pub fn ha_bridge_status(&self) -> Option<BridgeStatus> {
-        let startup = self.ha_bridge()?;
-        let status = startup.status.as_ref()?.borrow().clone();
-        Some(status)
+        match self.ha_bridge().as_deref()? {
+            HaBridgeStartup::ReadOnly { status, .. } => Some(status.borrow().clone()),
+            HaBridgeStartup::ReadWrite => None,
+        }
     }
 
     /// Starts a root Adapter dynamically and returns its principal.
@@ -673,19 +675,8 @@ impl IntegrationRuntime {
     }
 
     /// Sets one integration's status without a task (turned off, or unusable settings).
-    pub(crate) fn set_status(
-        &self,
-        id: &str,
-        state: IntegrationState,
-        message: Option<String>,
-    ) {
-        let now = crate::supervise::now_ms();
-        self.board.send_modify(|board| {
-            board
-                .entry(id.to_string())
-                .or_insert_with(|| IntegrationStatus::starting(id, now))
-                .transition(state, message, None, now);
-        });
+    pub(crate) fn set_status(&self, id: &str, phase: IntegrationPhase) {
+        crate::supervise::update_board(&self.board, id, &phase);
     }
 
     /// Starts supervising `id`. Does nothing when it is already supervised.
@@ -697,7 +688,7 @@ impl IntegrationRuntime {
         if tasks.contains_key(id) {
             return;
         }
-        self.set_status(id, IntegrationState::Starting, None);
+        self.set_status(id, IntegrationPhase::Starting);
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = tokio::spawn(supervise_integration(
             id.to_owned(),
@@ -816,7 +807,7 @@ impl IntegrationRuntime {
             board.wait_for(|board| {
                 board
                     .get(id)
-                    .is_some_and(|status| status.state != IntegrationState::Starting)
+                    .is_some_and(|status| status.state() != IntegrationState::Starting)
             }),
         )
         .await;
@@ -1288,28 +1279,13 @@ async fn start_sun_adapter(
     let Some(clock) = clock else {
         return Ok(());
     };
-    let Some(schedule) = first_schedule_matching(&sun.clock_glob, schedules) else {
+    let Some(schedule) = first_schedule_matching(sun.clock_glob.trim(), schedules) else {
         return Ok(());
     };
     if let Err(err) = clock.tick(schedule.as_str()).await {
         tracing::warn!(error = %err, "the sun reports on the clock's next tick instead");
     }
     Ok(())
-}
-
-/// The first clock schedule whose ticks (`/adapters/clock/<name>`) `glob` listens to.
-fn first_schedule_matching(
-    glob: &str,
-    schedules: &[crate::config::ClockScheduleConfig],
-) -> Option<String> {
-    let glob = PathGlob::new(glob.trim()).ok()?;
-    schedules
-        .iter()
-        .map(|schedule| schedule.name.trim())
-        .find(|name| {
-            WrathPath::new(format!("/adapters/clock/{name}")).is_ok_and(|path| glob.matches(&path))
-        })
-        .map(str::to_owned)
 }
 
 /// How long startup waits for every integration's first attempt before going on.
@@ -1614,9 +1590,9 @@ impl DaemonRuntime {
                 match &entry.problem {
                     Some(problem) => {
                         tracing::warn!("{}: {problem}", crate::integrations::display_name(id));
-                        status.transition(IntegrationState::Failed, Some(problem.clone()), None, now);
+                        status.transition(IntegrationPhase::Failed { message: problem.clone() }, now);
                     }
-                    None => status.transition(IntegrationState::Stopped, None, None, now),
+                    None => status.transition(IntegrationPhase::Stopped, now),
                 }
                 board.insert(id.to_string(), status);
             }
@@ -1862,7 +1838,7 @@ impl DaemonRuntime {
                 first_attempts.wait_for(|board| {
                     board
                         .values()
-                        .all(|status| status.state != IntegrationState::Starting)
+                        .all(|status| status.state() != IntegrationState::Starting)
                 }),
             )
             .await;
@@ -1878,7 +1854,7 @@ impl DaemonRuntime {
                     })
                 })
             };
-            let started = match status.state {
+            let started = match status.state() {
                 IntegrationState::Running | IntegrationState::Starting => true,
                 IntegrationState::Retrying => parts_run(),
                 _ => false,
@@ -1903,7 +1879,7 @@ impl DaemonRuntime {
                 let _ = tokio::time::timeout(
                     FIRST_ATTEMPT_WAIT,
                     first_attempts.wait_for(|board| {
-                        board.values().all(|status| status.state != IntegrationState::Starting)
+                        board.values().all(|status| status.state() != IntegrationState::Starting)
                     }),
                 )
                 .await;
@@ -2031,7 +2007,7 @@ impl SoftPart {
     fn startup_status(&self, now: i64) -> Option<IntegrationStatus> {
         let message = self.failure.clone()?;
         let mut status = IntegrationStatus::starting(self.id, now);
-        status.transition(IntegrationState::Failed, Some(message), None, now);
+        status.transition(IntegrationPhase::Failed { message }, now);
         Some(status)
     }
 }
@@ -2072,13 +2048,7 @@ async fn watch_soft_parts(
             };
             let message = crate::integrations::hub_part_problem(part.id, &raw);
             tracing::warn!("{message}");
-            let now = crate::supervise::now_ms();
-            board.send_modify(|board| {
-                board
-                    .entry(part.id.to_string())
-                    .or_insert_with(|| IntegrationStatus::starting(part.id, now))
-                    .transition(IntegrationState::Failed, Some(message), None, now);
-            });
+            crate::supervise::update_board(&board, part.id, &IntegrationPhase::Failed { message });
             false
         });
     }
@@ -2136,16 +2106,14 @@ async fn watch_vault_key(
         if problem == said {
             continue;
         }
-        let now = crate::supervise::now_ms();
         match &problem {
             Some(message) => {
                 tracing::warn!("{message}");
-                board.send_modify(|board| {
-                    board
-                        .entry("vault".to_string())
-                        .or_insert_with(|| IntegrationStatus::starting("vault", now))
-                        .transition(IntegrationState::Failed, Some(message.clone()), None, now);
-                });
+                crate::supervise::update_board(
+                    &board,
+                    "vault",
+                    &IntegrationPhase::Failed { message: message.clone() },
+                );
             }
             None => {
                 tracing::info!("The vault key is the one that sealed the vault again");
@@ -2489,10 +2457,12 @@ async fn start_setup_adapter(
 }
 
 /// What the daemon keeps from a Home Assistant bridge start.
-struct HaBridgeStartup {
-    read_only: bool,
-    blocked_writes: Option<Arc<AtomicU64>>,
-    status: Option<watch::Receiver<BridgeStatus>>,
+enum HaBridgeStartup {
+    ReadOnly {
+        blocked_writes: Arc<AtomicU64>,
+        status: watch::Receiver<BridgeStatus>,
+    },
+    ReadWrite,
 }
 
 fn ha_bridge_config(
@@ -2523,23 +2493,17 @@ fn start_ha_bridge_adapter(
             ReadOnlyHaBridgeAdapter::try_new(config)
                 .map_err(|err| adapter_failed("ha-bridge", err))?,
         );
-        let blocked_writes = Some(adapter.blocked_outbound_counter());
-        let status = Some(adapter.status_watcher());
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
-        Ok(HaBridgeStartup {
-            read_only,
-            blocked_writes,
-            status,
-        })
+        let startup = HaBridgeStartup::ReadOnly {
+            blocked_writes: adapter.blocked_outbound_counter(),
+            status: adapter.status_watcher(),
+        };
+        start_guarded_root_adapter(supervisor, grants, adapter)?;
+        Ok(startup)
     } else {
         let adapter =
             HaBridgeAdapter::try_new(config).map_err(|err| adapter_failed("ha-bridge", err))?;
         start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
-        Ok(HaBridgeStartup {
-            read_only,
-            blocked_writes: None,
-            status: None,
-        })
+        Ok(HaBridgeStartup::ReadWrite)
     }
 }
 
@@ -5713,6 +5677,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
+    #[tokio::test]
+    async fn bridge_mirror_owns_both_observers_even_when_the_profile_forces_it() {
+        for (profile, read_only, mirror) in [
+            (SafetyProfile::Standard, false, false),
+            (SafetyProfile::Standard, true, true),
+            (SafetyProfile::SideBySideReadonly, false, true),
+        ] {
+            let bus = EventBus::new("bridge-start");
+            let supervisor = Supervisor::new(Arc::clone(&bus));
+            let bridge = crate::config::HaBridgeSection {
+                ws_url: "ws://127.0.0.1:8123/api/websocket".into(),
+                token: "test-token".into(),
+                read_only,
+                ..Default::default()
+            };
+            let startup = start_ha_bridge_adapter(&supervisor, bus.grants().as_ref(), &bridge, profile)
+                .expect("valid bridge");
+            match startup {
+                HaBridgeStartup::ReadOnly { blocked_writes, status } => {
+                    assert!(mirror);
+                    assert_eq!(blocked_writes.load(Ordering::Relaxed), 0);
+                    assert_eq!(*status.borrow(), BridgeStatus::Idle);
+                }
+                HaBridgeStartup::ReadWrite => assert!(!mirror),
+            }
+            supervisor.shutdown_all();
+        }
+    }
+
     #[test]
     fn the_sun_is_ticked_on_the_first_schedule_it_listens_to() {
         let schedule = |name: &str| crate::config::ClockScheduleConfig {
@@ -6196,12 +6189,12 @@ mod tests {
         for part in ["recorder", "clock", "flows"] {
             if let Some(status) = board.get(part) {
                 assert_ne!(
-                    status.state,
+                    status.state(),
                     IntegrationState::Failed,
                     "clean shutdown falsely marked soft part '{part}' failed: {:?}",
-                    status.message
+                    status.message()
                 );
-                if let Some(message) = &status.message {
+                if let Some(message) = status.message() {
                     assert!(
                         !message.contains("stopped unexpectedly"),
                         "clean shutdown emitted false 'stopped unexpectedly' for '{part}': {message}"
