@@ -88,7 +88,7 @@ const MAX_HOST_LEN: usize = 255;
 
 /// Longest accepted chunk-size line, excluding its terminating CRLF.
 ///
-/// Bounds the `NeedSize` state: without it a peer that never sends a CRLF would grow the
+/// Bounds the `Size` state: without it a peer that never sends a CRLF would grow the
 /// response buffer without limit.
 const MAX_CHUNK_SIZE_LINE_LEN: usize = 64;
 
@@ -1187,19 +1187,18 @@ fn reason_phrase(status: u16) -> &'static str {
 // Response reading (home hub)
 // ---------------------------------------------------------------------------------------
 
-/// Which body framing a response head chose. Exactly one is ever selected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Framing {
-    /// [`ResponseReader::read_head`] has not run yet.
-    Unset,
-    /// No body at all (`1xx`, `204`, `304`).
+#[derive(Debug, Clone, Copy)]
+enum ResponsePhase {
+    Head,
+    Body(BodyFraming),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BodyFraming {
     Empty,
-    /// Exactly `n` body bytes remain.
-    Fixed(usize),
-    /// The body runs until the peer closes the connection.
+    Fixed { remaining: usize },
     UntilEof,
-    /// RFC 9112 §7 chunked transfer coding.
-    Chunked,
+    Chunked { state: ChunkState },
 }
 
 /// Incremental chunked-body state machine.
@@ -1209,21 +1208,19 @@ enum Framing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkState {
     /// Waiting for a chunk-size line.
-    NeedSize,
+    Size,
     /// `remaining` bytes of the current chunk are still unread.
-    NeedData {
+    Data {
         /// Bytes of the current chunk still to return.
         remaining: usize,
     },
     /// Waiting for the CRLF that terminates chunk data.
-    NeedDataCrlf,
+    DataCrlf,
     /// Consuming the trailer section after the terminating zero-size chunk.
-    NeedTrailers {
+    Trailers {
         /// Trailer bytes consumed so far.
         consumed: usize,
     },
-    /// The terminating chunk and its trailer section have been fully consumed.
-    Done,
 }
 
 /// A bounded, incremental HTTP/1.1 response reader.
@@ -1238,9 +1235,7 @@ enum ChunkState {
 pub struct ResponseReader {
     stream: TcpStream,
     buf: Vec<u8>,
-    framing: Framing,
-    chunk_state: ChunkState,
-    head_read: bool,
+    phase: ResponsePhase,
     request_method: Option<String>,
 }
 
@@ -1253,9 +1248,7 @@ impl std::fmt::Debug for ResponseReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResponseReader")
             .field("buffered_bytes", &self.buf.len())
-            .field("framing", &self.framing)
-            .field("chunk_state", &self.chunk_state)
-            .field("head_read", &self.head_read)
+            .field("phase", &self.phase)
             .field("expects_no_body", &self.expects_no_body())
             .finish()
     }
@@ -1271,9 +1264,7 @@ impl ResponseReader {
         Self {
             stream,
             buf: Vec::new(),
-            framing: Framing::Unset,
-            chunk_state: ChunkState::NeedSize,
-            head_read: false,
+            phase: ResponsePhase::Head,
             request_method: None,
         }
     }
@@ -1340,7 +1331,7 @@ impl ResponseReader {
         &mut self,
         max_head_bytes: usize,
     ) -> Result<HttpResponseHead, RelayError> {
-        if self.head_read {
+        if matches!(self.phase, ResponsePhase::Body(_)) {
             return Err(RelayError::Http(
                 "response head has already been read".to_string(),
             ));
@@ -1402,8 +1393,7 @@ impl ResponseReader {
                 continue;
             }
 
-            self.framing = choose_framing(status, &headers)?;
-            self.head_read = true;
+            self.phase = ResponsePhase::Body(choose_framing(status, &headers)?);
             return Ok(HttpResponseHead { status, headers });
         }
     }
@@ -1427,22 +1417,19 @@ impl ResponseReader {
         max_chunk: usize,
     ) -> Result<Option<Vec<u8>>, RelayError> {
         let max_chunk = max_chunk.max(1);
-        if self.framing == Framing::Unset {
+        let ResponsePhase::Body(framing) = self.phase else {
             return Err(RelayError::Http(
                 "response head has not been read".to_string(),
             ));
-        }
+        };
         if self.expects_no_body() {
             return Ok(None);
         }
-        match self.framing {
-            Framing::Unset => Err(RelayError::Http(
-                "response head has not been read".to_string(),
-            )),
-            Framing::Empty => Ok(None),
-            Framing::Fixed(remaining) => self.read_fixed(remaining, max_chunk).await,
-            Framing::UntilEof => self.read_until_eof(max_chunk).await,
-            Framing::Chunked => self.read_chunked(max_chunk).await,
+        match framing {
+            BodyFraming::Empty => Ok(None),
+            BodyFraming::Fixed { remaining } => self.read_fixed(remaining, max_chunk).await,
+            BodyFraming::UntilEof => self.read_until_eof(max_chunk).await,
+            BodyFraming::Chunked { .. } => self.read_chunked(max_chunk).await,
         }
     }
 
@@ -1501,7 +1488,9 @@ impl ResponseReader {
         }
         let take = remaining.min(max_chunk).min(self.buf.len());
         let data = self.take(take);
-        self.framing = Framing::Fixed(remaining.saturating_sub(take));
+        self.phase = ResponsePhase::Body(BodyFraming::Fixed {
+            remaining: remaining.saturating_sub(take),
+        });
         Ok(Some(data))
     }
 
@@ -1514,16 +1503,11 @@ impl ResponseReader {
         Ok(Some(self.take(take)))
     }
 
-    /// Chunked body: an incremental state machine.
-    ///
-    /// Never returns `Ok(None)` before the terminating zero-size chunk and its trailer
-    /// section have been fully consumed, so a caller cannot mistake a partially read body
-    /// for a complete one.
+    /// A chunked response becomes empty only after its trailers have been consumed.
     async fn read_chunked(&mut self, max_chunk: usize) -> Result<Option<Vec<u8>>, RelayError> {
-        loop {
-            match self.chunk_state {
-                ChunkState::Done => return Ok(None),
-                ChunkState::NeedSize => {
+        while let ResponsePhase::Body(BodyFraming::Chunked { state }) = self.phase {
+            match state {
+                ChunkState::Size => {
                     if let Some(pos) = find_crlf(&self.buf) {
                         if pos > MAX_CHUNK_SIZE_LINE_LEN {
                             return Err(RelayError::Http("chunk size line too long".to_string()));
@@ -1537,11 +1521,11 @@ impl ResponseReader {
                         let size = parsed?;
                         let consume = pos.saturating_add(2).min(self.buf.len());
                         self.buf.drain(..consume);
-                        self.chunk_state = if size == 0 {
-                            ChunkState::NeedTrailers { consumed: 0 }
+                        self.set_chunk_state(if size == 0 {
+                            ChunkState::Trailers { consumed: 0 }
                         } else {
-                            ChunkState::NeedData { remaining: size }
-                        };
+                            ChunkState::Data { remaining: size }
+                        });
                     } else {
                         if self.buf.len() > MAX_CHUNK_SIZE_LINE_LEN {
                             return Err(RelayError::Http("chunk size line too long".to_string()));
@@ -1553,9 +1537,9 @@ impl ResponseReader {
                         }
                     }
                 }
-                ChunkState::NeedData { remaining } => {
+                ChunkState::Data { remaining } => {
                     if remaining == 0 {
-                        self.chunk_state = ChunkState::NeedDataCrlf;
+                        self.set_chunk_state(ChunkState::DataCrlf);
                         continue;
                     }
                     if self.buf.is_empty() {
@@ -1569,21 +1553,21 @@ impl ResponseReader {
                     let take = remaining.min(max_chunk).min(self.buf.len());
                     let data = self.take(take);
                     let left = remaining.saturating_sub(take);
-                    self.chunk_state = if left == 0 {
-                        ChunkState::NeedDataCrlf
+                    self.set_chunk_state(if left == 0 {
+                        ChunkState::DataCrlf
                     } else {
-                        ChunkState::NeedData { remaining: left }
-                    };
+                        ChunkState::Data { remaining: left }
+                    });
                     return Ok(Some(data));
                 }
-                ChunkState::NeedDataCrlf => {
+                ChunkState::DataCrlf => {
                     let terminator_ok = match self.buf.get(..2) {
                         Some(bytes) => bytes == b"\r\n",
                         None => false,
                     };
                     if terminator_ok {
                         self.buf.drain(..2);
-                        self.chunk_state = ChunkState::NeedSize;
+                        self.set_chunk_state(ChunkState::Size);
                         continue;
                     }
                     // A single buffered byte that is not a CR can never become a valid
@@ -1599,7 +1583,7 @@ impl ResponseReader {
                         ));
                     }
                 }
-                ChunkState::NeedTrailers { consumed } => {
+                ChunkState::Trailers { consumed } => {
                     if let Some(pos) = find_crlf(&self.buf) {
                         let next = consumed.saturating_add(pos).saturating_add(2);
                         if next > MAX_TRAILER_BYTES {
@@ -1611,10 +1595,10 @@ impl ResponseReader {
                         let consume = pos.saturating_add(2).min(self.buf.len());
                         self.buf.drain(..consume);
                         if is_final {
-                            self.chunk_state = ChunkState::Done;
-                            return Ok(None);
+                            self.phase = ResponsePhase::Body(BodyFraming::Empty);
+                            break;
                         }
-                        self.chunk_state = ChunkState::NeedTrailers { consumed: next };
+                        self.set_chunk_state(ChunkState::Trailers { consumed: next });
                     } else {
                         if consumed.saturating_add(self.buf.len()) > MAX_TRAILER_BYTES {
                             return Err(RelayError::Http(
@@ -1630,6 +1614,12 @@ impl ResponseReader {
                 }
             }
         }
+        Ok(None)
+    }
+
+    /// Commit progress before the next socket read so cancellation can resume it.
+    fn set_chunk_state(&mut self, state: ChunkState) {
+        self.phase = ResponsePhase::Body(BodyFraming::Chunked { state });
     }
 }
 
@@ -1671,7 +1661,7 @@ fn parse_status_line(line: &str) -> Result<u16, RelayError> {
 }
 
 /// Chooses exactly one body framing for a response head, failing closed on ambiguity.
-fn choose_framing(status: u16, headers: &[(String, String)]) -> Result<Framing, RelayError> {
+fn choose_framing(status: u16, headers: &[(String, String)]) -> Result<BodyFraming, RelayError> {
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
     for (name, value) in headers {
@@ -1718,15 +1708,17 @@ fn choose_framing(status: u16, headers: &[(String, String)]) -> Result<Framing, 
         ));
     }
     if status == 204 || status == 304 || (100..200).contains(&status) {
-        return Ok(Framing::Empty);
+        return Ok(BodyFraming::Empty);
     }
     if chunked {
-        return Ok(Framing::Chunked);
+        return Ok(BodyFraming::Chunked {
+            state: ChunkState::Size,
+        });
     }
     if let Some(length) = content_length {
-        return Ok(Framing::Fixed(length));
+        return Ok(BodyFraming::Fixed { remaining: length });
     }
-    Ok(Framing::UntilEof)
+    Ok(BodyFraming::UntilEof)
 }
 
 /// Parses a chunk-size line, ignoring any `;chunk-extension` suffix.
