@@ -71,7 +71,7 @@ use wrath_adapter_sdk::wrath_core::{
 };
 
 use crate::codec::{
-    self, AnnounceCommand, AnnouncePlan, CastCodec, CastInput, CastOutput, CastState, CastStep,
+    self, AnnounceCommand, AnnouncementId, CastCodec, CastInput, CastOutput, CastState, CastStep,
     ControlCommand, SessionRef,
 };
 use crate::endpoint;
@@ -740,7 +740,7 @@ async fn handle_media_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Hand
         .ok_or_else(|| SdkError::handler("unknown_thing", "request path is not a receiver"))?
         .to_owned();
 
-    let performed = send_steps(&shell, &runtime, &device, steps).await?;
+    let performed = send_steps(&shell, &runtime, &device, steps, None).await?;
     Ok(HandlerResponse::json(json!({
         "ok": true,
         "device": device,
@@ -768,7 +768,7 @@ async fn handle_control_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Ha
         .ok_or_else(|| SdkError::handler("unknown_thing", "request path is not a receiver"))?
         .to_owned();
 
-    let performed = send_steps(&shell, &runtime, &device, steps).await?;
+    let performed = send_steps(&shell, &runtime, &device, steps, None).await?;
     Ok(HandlerResponse::json(json!({
         "ok": true,
         "device": device,
@@ -788,33 +788,41 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
         )
     })?;
 
-    let plan: AnnouncePlan = {
-        let state = shell.lock_state();
-        shell
+    // Plan and claim the receiver together so competing handlers cannot share a token.
+    let (plan, id, outputs) = {
+        let mut state = shell.lock_state();
+        let plan = shell
             .codec
             .plan_announce(&state, &key, &command, &shell.allowed_uri_hosts)
-            .map_err(algebra)?
+            .map_err(algebra)?;
+        let start = codec::announcement_started_input(plan.device(), plan.announcement())
+            .map_err(algebra)?;
+        let (next, outputs) = shell.codec.step(&state, start);
+        let id = next
+            .active_announcement(plan.device())
+            .ok_or_else(announcement_interrupted)?;
+        *state = next;
+        (plan, id, outputs)
     };
-    let device = plan.device.clone();
-
-    fold(
-        &shell,
-        &runtime,
-        vec![codec::announcement_started_input(&device, &plan.announcement).map_err(algebra)?],
-    )?;
+    let device = plan.device().to_owned();
+    publish_outputs(&shell, &runtime, outputs)?;
 
     let mut failure: Option<String> = None;
-    if let Err(err) = send_steps(&shell, &runtime, &device, plan.prepare_steps.clone()).await {
+    let prepare = plan.prepare_steps().to_vec();
+    if let Err(err) = send_steps(&shell, &runtime, &device, prepare, Some(id)).await {
         failure = Some(err.to_string());
     }
 
     let session: Option<SessionRef> = {
         let state = shell.lock_state();
-        state.devices.get(&device).and_then(codec::primary_session)
+        state
+            .devices()
+            .get(&device)
+            .and_then(codec::primary_session)
     };
-    let session = match session {
+    let session = match session.filter(|session| plan.accepts_session(session)) {
         Some(session) => Some(session),
-        None if failure.is_none() && plan.needs_session => {
+        None if failure.is_none() && plan.waits_for_session() => {
             let waited = wait_for_session(&shell, &device, MAX_SESSION_WAIT).await;
             if waited.is_none() {
                 failure = Some(
@@ -830,18 +838,20 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
     if failure.is_none() {
         match session.as_ref() {
             Some(session) => {
-                let request_id = {
-                    let state = shell.lock_state();
-                    codec::next_request_id(&state, &device)
-                };
+                let request_id = shell
+                    .lock_state()
+                    .announcement_request_id(&device, id)
+                    .ok_or_else(announcement_interrupted)?;
                 match shell.codec.announce_load_steps(
                     &device,
                     session,
-                    &plan.announcement,
+                    plan.announcement(),
                     request_id,
                 ) {
                     Ok(steps) => {
-                        if let Err(err) = send_steps(&shell, &runtime, &device, steps).await {
+                        if let Err(err) =
+                            send_steps(&shell, &runtime, &device, steps, Some(id)).await
+                        {
                             failure = Some(err.to_string());
                         }
                     }
@@ -854,21 +864,23 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
         }
     }
 
-    tokio::time::sleep(Duration::from_millis(plan.announcement.duration_ms)).await;
+    tokio::time::sleep(Duration::from_millis(plan.announcement().duration_ms())).await;
 
-    let outcome = if plan.announcement.restore {
-        let request_id = {
-            let state = shell.lock_state();
-            codec::next_request_id(&state, &device)
-        };
+    let request_id = shell
+        .lock_state()
+        .announcement_request_id(&device, id)
+        .ok_or_else(announcement_interrupted)?;
+    let outcome = if plan.announcement().restore() {
         let steps = shell.codec.announce_restore_steps(
             &device,
-            &plan.snapshot,
+            plan.snapshot(),
             session.as_ref(),
             request_id,
         );
         let sent = match steps {
-            Ok(steps) => send_steps(&shell, &runtime, &device, steps).await.is_ok(),
+            Ok(steps) => send_steps(&shell, &runtime, &device, steps, Some(id))
+                .await
+                .is_ok(),
             Err(_) => false,
         };
         if failure.is_none() && sent {
@@ -885,7 +897,7 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
     fold(
         &shell,
         &runtime,
-        vec![codec::announcement_finished_input(&device, outcome).map_err(algebra)?],
+        vec![codec::announcement_finished_input(&device, id, outcome).map_err(algebra)?],
     )?;
 
     if let Some(message) = failure {
@@ -894,11 +906,18 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
     Ok(HandlerResponse::json(json!({
         "ok": true,
         "device": device,
-        "kind": plan.announcement.kind.as_str(),
-        "volume": plan.announcement.volume,
-        "duration_ms": plan.announcement.duration_ms,
+        "kind": plan.announcement().kind().as_str(),
+        "volume": plan.announcement().volume(),
+        "duration_ms": plan.announcement().duration_ms(),
         "restored": outcome == codec::RestoreOutcome::Restored,
     })))
+}
+
+fn announcement_interrupted() -> SdkError {
+    SdkError::handler(
+        "announce_failed",
+        "the receiver disconnected during the announcement",
+    )
 }
 
 /// Waits until a receiver reports a media session, or the deadline passes.
@@ -911,7 +930,7 @@ async fn wait_for_session(
     loop {
         {
             let state = shell.lock_state();
-            if let Some(session) = state.devices.get(device).and_then(codec::primary_session) {
+            if let Some(session) = state.devices().get(device).and_then(codec::primary_session) {
                 return Some(session);
             }
         }
@@ -938,7 +957,14 @@ fn fold(
         }
         all
     };
+    publish_outputs(shell, runtime, outputs)
+}
 
+fn publish_outputs(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    outputs: Vec<CastOutput>,
+) -> SdkResult<Vec<CastStep>> {
     let mut steps: Vec<CastStep> = Vec::new();
     for output in outputs {
         match output {
@@ -1025,6 +1051,7 @@ async fn send_steps(
     runtime: &AdapterRuntime<Arc<Shell>>,
     device: &str,
     steps: Vec<CastStep>,
+    announcement: Option<AnnouncementId>,
 ) -> SdkResult<usize> {
     if steps.is_empty() {
         return Ok(0);
@@ -1036,6 +1063,13 @@ async fn send_steps(
     let sender = sender
         .ok_or_else(|| SdkError::handler("not_connected", "no open connection to that receiver"))?;
 
+    // Check after pinning the socket's sender. A reconnect after this point can only
+    // close that channel; these steps cannot reach the replacement socket.
+    if let Some(id) = announcement {
+        if shell.lock_state().active_announcement(device) != Some(id) {
+            return Err(announcement_interrupted());
+        }
+    }
     let count = steps.len();
     for step in steps {
         let bytes = frame::encode_framed(&step.message).map_err(algebra)?;

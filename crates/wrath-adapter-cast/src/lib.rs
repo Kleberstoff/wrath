@@ -93,13 +93,14 @@
 //!     &serde_json::from_str::<serde_json::Value>(payload).expect("fixture is json"),
 //! )?;
 //!
+//! let (state, _) = CastCodec::new().step(&CastState::default(), CastInput::Connected {device: "abc123".into()});
 //! let (state, outputs) = CastCodec::new().step(
-//!     &CastState::default(),
+//!     &state,
 //!     CastInput::Frame { device: "abc123".to_owned(), message },
 //! );
 //!
-//! assert_eq!(state.devices["abc123"].volume, Some(0.42));
-//! assert_eq!(codec::device_payload(&state.devices["abc123"])["volume"], 0.42);
+//! let reading = state.devices()["abc123"].reading().unwrap();
+//! assert_eq!(codec::device_payload(reading)["volume"], 0.42);
 //! assert!(outputs.iter().any(|output| output.delta().is_some()));
 //! # Ok::<(), wrath_adapter_sdk::pure::AlgebraError>(())
 //! ```
@@ -122,9 +123,9 @@ pub use codec::{
     announce_payload, announcement_finished_input, announcement_started_input, device_id_of,
     device_ids, device_key, device_payload, device_schemas, next_request_id, primary_session,
     snapshot_of, status_key, status_payload, status_schemas, validate_device_id, AnnounceCommand,
-    AnnounceKind, AnnouncePlan, Announcement, CastCodec, CastInput, CastOutput, CastState,
-    CastStep, ControlAction, ControlCommand, DeviceState, PlaybackSnapshot, RestoreOutcome,
-    SessionRef, DEFAULT_ANNOUNCE_MS, DEFAULT_ANNOUNCE_VOLUME, DEFAULT_CONTENT_TYPE,
+    AnnounceKind, AnnouncePlan, Announcement, AnnouncementId, CastCodec, CastInput, CastOutput,
+    CastState, CastStep, ControlAction, ControlCommand, DeviceState, PlaybackSnapshot, PlayerReading,
+    RestoreOutcome, SessionRef, DEFAULT_ANNOUNCE_MS, DEFAULT_ANNOUNCE_VOLUME, DEFAULT_CONTENT_TYPE,
     DEVICE_KEY_PREFIX, MAX_ANNOUNCE_MS, MAX_DEVICES, MAX_DEVICE_ID_BYTES, MAX_SEEK_SECS,
     MAX_SESSIONS, MIN_ANNOUNCE_MS, STATUS_KEY,
 };
