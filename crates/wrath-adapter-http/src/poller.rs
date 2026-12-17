@@ -177,8 +177,8 @@ pub(crate) fn register_poll_targets(
 
 /// Subscribes to the clock ticks that drive polling.
 ///
-/// Call it before anything awaits or is spawned, so a tick sent once the adapter is listening
-/// is never missed.
+/// Subscribe before announcing readiness so a tick sent as soon as the adapter
+/// is listening reaches the poller.
 pub(crate) fn subscribe_clock(ctx: &AdapterContext, clock_path_glob: PathGlob) -> Subscription {
     ctx.subscribe_observer(
         RouteFilter::new(
@@ -202,8 +202,8 @@ pub(crate) async fn run_poller_loop(
 
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }

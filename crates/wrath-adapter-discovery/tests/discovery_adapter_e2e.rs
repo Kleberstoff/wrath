@@ -187,6 +187,29 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
         "discovery adapter must be running"
     );
 
+    // A responder can omit A/AAAA. Once an address arrives it takes precedence
+    // over the sender, including on a later service-only refresh.
+    for (port, addresses, expected) in [
+        (8000, vec![], "127.0.0.1"),
+        (8001, vec!["192.0.2.1".to_string()], "192.0.2.1"),
+        (8002, vec![], "192.0.2.1"),
+    ] {
+        let wire = encode_mdns_response(&MdnsServiceRecord {
+            service_type: "_test._tcp.local".into(),
+            instance_name: "device._test._tcp.local".into(),
+            host: Some("device.local".into()),
+            port: Some(port),
+            addresses,
+            txt: BTreeMap::from([("version".into(), "1".into())]),
+            ttl_secs: 120,
+        });
+        sender.send_to(&wire, mdns_addr).await.unwrap();
+        let ev = recv_event(&sub, Duration::from_secs(2)).await;
+        let found: DiscoveryFoundPayload = serde_json::from_value(ev.payload).unwrap();
+        assert_eq!(found.port, Some(port));
+        assert_eq!(found.addresses, [expected]);
+    }
+
     // 2. Send RFC 6762 goodbye packet (TTL = 0) for _hap._tcp -> discovery.lost@1!
     let goodbye = encode_mdns_response(&MdnsServiceRecord {
         service_type: "_hap._tcp.local".to_string(),
@@ -604,7 +627,7 @@ async fn large_mdns_packet_over_4kb_is_received_and_parsed_without_truncation() 
 }
 
 #[tokio::test]
-async fn short_srv_refresh_never_shortens_existing_candidate_deadline() {
+async fn short_srv_refresh_preserves_existing_candidate_deadline() {
     let bus = EventBus::new("discovery-ttl-preserve-test");
     let sup = Supervisor::new(Arc::clone(&bus));
     let mock_listener = MockDiscoveryListener::new("eth0");
@@ -620,40 +643,37 @@ async fn short_srv_refresh_never_shortens_existing_candidate_deadline() {
 
     sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    // Initial full announcement with long TTL (3600s).
-    let initial = encode_mdns_response(&MdnsServiceRecord {
-        service_type: "_hue._tcp.local".to_string(),
-        instance_name: "Philips Hue._hue._tcp.local".to_string(),
-        host: Some("hue.local".to_string()),
-        port: Some(443),
-        addresses: vec!["192.168.1.50".to_string()],
-        txt: BTreeMap::new(),
-        ttl_secs: 3600,
-    });
-    mock_listener.push_mdns_bytes(&initial).unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let first_expiry = adapter.active_candidates()[0].expires_at;
-
-    // Subsequent short-TTL refresh (1s) must not pull expires_at backwards.
-    let short_refresh = encode_mdns_response(&MdnsServiceRecord {
-        service_type: "_hue._tcp.local".to_string(),
-        instance_name: "Philips Hue._hue._tcp.local".to_string(),
-        host: Some("hue.local".to_string()),
-        port: Some(443),
-        addresses: vec!["192.168.1.50".to_string()],
-        txt: BTreeMap::new(),
-        ttl_secs: 1,
-    });
-    mock_listener.push_mdns_bytes(&short_refresh).unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let after_expiry = adapter.active_candidates()[0].expires_at;
-
-    assert!(
-        after_expiry >= first_expiry,
-        "short-TTL refresh must not shorten active expiry ({after_expiry} < {first_expiry})"
-    );
+    for ttl_secs in [3600, 1] {
+        let wire = encode_mdns_response(&MdnsServiceRecord {
+            service_type: "_test._tcp.local".to_string(),
+            instance_name: "device._test._tcp.local".to_string(),
+            host: Some("device.local".to_string()),
+            port: Some(443),
+            addresses: vec!["192.0.2.1".to_string()],
+            txt: BTreeMap::new(),
+            ttl_secs,
+        });
+        mock_listener.push_mdns_bytes(&wire).unwrap();
+        // Wait for this specific refresh even when the payload is coalesced.
+        let current = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(found) = adapter
+                    .active_candidates()
+                    .pop()
+                    .filter(|c| c.ttl_secs == ttl_secs)
+                {
+                    break found;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (current.expires_at - current.first_seen).num_seconds(),
+            3600
+        );
+    }
 
     sup.shutdown_all();
 }
