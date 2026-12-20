@@ -182,7 +182,7 @@ fn stepper(
 }
 
 /// A row of mutually exclusive choices; the active one is filled.
-fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: bool) -> El {
+pub(super) fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: bool) -> El {
     let group = if k.narrow { row().w_full().flex_wrap() } else if stretch { row().w_full() } else { row() };
     options.into_iter().fold(
         k.segment_track(group.key(key.clone()).role("radiogroup").label(label)),
@@ -201,7 +201,7 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: 
             };
             let caption = text(&seg.label).font(font).color(ink).truncate().shrink().a11y_hidden();
             let mut item = k
-                .segment(seg.active, if k.narrow { 0.0 } else { 8.0 }, caption)
+                .segment(seg.active, if k.narrow { 0.0 } else { 12.0 }, caption)
                 .key(format!("{key}-{}", seg.label.to_ascii_lowercase().replace(' ', "-")))
                 .role("radio")
                 .label(seg.label.clone())
@@ -212,6 +212,8 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: 
                 // Reserve extra space for long source names in the smallest column.
                 let weight = if k.compact_phone { seg.label.chars().count().max(8) as f32 } else { 1.0 };
                 item = item.flex_basis(0.0).grow(weight).min_w(k.min_target());
+            } else {
+                item = item.min_w(46.0);
             }
             if !seg.disabled && !seg.active {
                 item = item.on_press(seg.on_press);
@@ -223,15 +225,15 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: 
 
 type PressHandler = Box<dyn Fn(&mut State, &mut Tx)>;
 
-struct Segment {
-    label: String,
-    active: bool,
-    disabled: bool,
-    on_press: PressHandler,
+pub(super) struct Segment {
+    pub(super) label: String,
+    pub(super) active: bool,
+    pub(super) disabled: bool,
+    pub(super) on_press: PressHandler,
 }
 
 impl Segment {
-    fn new(label: impl Into<String>, active: bool, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> Self {
+    pub(super) fn new(label: impl Into<String>, active: bool, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> Self {
         Self {
             label: label.into(),
             active,
@@ -576,6 +578,12 @@ pub(super) fn slot_control(
             Tone::Neutral,
         )),
         Detail::Sensor | Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Other) => {
+            if let Some(inline) = super::gauges::sensor_visual(s, k, thing, view).and_then(|v| v.inline_desktop) {
+                if k.narrow && s.devices.expanded.contains(path) {
+                    return Some(el().key(format!("slot-empty-{path}")).a11y_hidden());
+                }
+                return Some(inline);
+            }
             let tone = view.alert.as_ref().map_or(Tone::Neutral, |a| a.tone);
             Some(readout(
                 k,
@@ -630,18 +638,30 @@ pub(super) fn strips(
         out.push(keypad(k, dark, path, name, &kp.action, kp.digits.len()));
     }
     if s.devices.expanded.contains(path) {
-        let split = wide_row && view.kind == DeviceKind::Thermostat && has_details(view);
+        let air_quality = super::gauges::read_air_quality(s, path);
+        let energy_daily = super::gauges::read_energy_daily(s, path);
+        let has_hist = !matches!(view.detail, Detail::Camera(_))
+            && crate::devices::history::supports_history(view.kind, thing);
+        let split_thermo = wide_row && view.kind == DeviceKind::Thermostat && has_details(view);
+        let split_energy = wide_row && !split_thermo && energy_daily.is_some() && has_hist;
+        let split_air = wide_row && !split_thermo && !split_energy && air_quality.is_some() && has_hist;
+        let split = split_thermo || split_energy || split_air;
         let history = || super::history::history_strip(s, k, thing, &view.detail, split);
         if has_details(view) {
             let controls = details(s, k, path, name, view, wide_row, level);
-            out.push(if split { split_columns(k, controls, history()) } else { controls });
+            out.push(if split_thermo { split_columns(k, controls, history()) } else { controls });
         }
-        if let Some(daily_el) = energy_daily_strip(s, k, path) {
-            out.push(daily_el);
+        if let Some(ed) = &energy_daily {
+            let panel = super::gauges::energy_daily_panel(k, path, ed, split_energy);
+            out.push(if split_energy { split_columns(k, panel, history()) } else { panel });
+        }
+        if let Some(aq) = air_quality {
+            let panel = super::gauges::air_quality_panel(k, path, aq, split_air);
+            out.push(if split_air { split_columns(k, panel, history()) } else { panel });
         }
         if matches!(view.detail, Detail::Camera(_)) {
             out.push(camera_strip(s, k, dark, thing));
-        } else if !split && crate::devices::history::supports_history(view.kind, thing) {
+        } else if !split && has_hist {
             out.push(history());
         }
         out.extend(linked);
@@ -685,48 +705,6 @@ pub(super) fn strips(
         out.push(failure_line(k, dark, path, failure));
     }
     out
-}
-
-fn energy_daily_strip(s: &State, k: &Kit, path: &str) -> Option<El> {
-    let val = s.latest_value(path, "energy_daily@1")?;
-    let date = val.get("date").and_then(|v| v.as_str()).unwrap_or("");
-    let complete = val.get("complete").and_then(|v| v.as_bool()).unwrap_or(false);
-    let status = if complete { "Final" } else { "In progress" };
-    let header = if date.is_empty() {
-        format!("Daily energy ({status})")
-    } else {
-        format!("{date}, {status}")
-    };
-    let mut rows = Vec::new();
-    for (field, label) in [
-        ("solar_kwh", "Solar generated"),
-        ("consumption_kwh", "Home used"),
-        ("self_consumed_kwh", "Self-consumed"),
-        ("grid_import_kwh", "Grid import"),
-        ("grid_export_kwh", "Grid export"),
-        ("battery_charge_kwh", "Battery charged"),
-        ("battery_discharge_kwh", "Battery discharged"),
-    ] {
-        if let Some(n) = val.get(field).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) {
-            rows.push(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(text(label).font(ty_label()).color(k.c.text_muted))
-                    .child(text(format!("{n:.2} kWh")).font(ty_value()).color(k.c.text_base)),
-            );
-        }
-    }
-    if rows.is_empty() {
-        return None;
-    }
-    Some(
-        strip(format!("energy-daily-{path}"), "Daily energy")
-            .child(text(header).font(ty_label()).color(k.c.text_muted))
-            .children(rows),
-    )
 }
 
 fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
@@ -1159,26 +1137,43 @@ fn details(s: &State, k: &Kit, path: &str, name: &str, view: &DeviceView, wide_r
                 .collect();
             body = body.child(labeled(k, "Mode", segmented(k, format!("thermo-mode-{path}"), &format!("{name} mode"), modes, wide_row)));
             body = body.child(super::thermostat::range(s, k, path, name, t));
-            let accessory = |label: &str, ctl: El| {
-                if wide_row {
-                    row().center_y().gap(10.0)
-                        .child(text(label).font(ty_label()).color(k.c.text_muted)).child(ctl)
-                } else {
-                    labeled(k, label, ctl)
-                }
-            };
-            let mut extras = if wide_row { row().w_full().gap(24.0).flex_wrap() } else { col().w_full().gap(8.0) };
-            if let Some(eco) = t.eco {
-                extras = extras.child(accessory("Eco", button(k, dark, format!("thermo-eco-{path}"),
-                    if eco { "Turn off" } else { "Turn on" }, eco, busy, send(path, DeviceAction::SetEco(!eco)))));
-            }
             if let Some(running) = t.fan_timer_mode {
-                extras = extras.child(accessory(if running { "Fan on" } else { "Fan" },
-                    button(k, dark, format!("thermo-fan-{path}"), "Run for 15 min", false, busy,
-                        send(path, DeviceAction::RunFan))));
+                const FAN_TIMERS: [(&str, u64); 6] = [
+                    ("Off", 0),
+                    ("15m", 900),
+                    ("30m", 1800),
+                    ("1h", 3600),
+                    ("2h", 7200),
+                    ("4h", 14400),
+                ];
+                let opts = FAN_TIMERS
+                    .into_iter()
+                    .map(|(label, secs)| {
+                        let active = if secs == 0 {
+                            !running
+                        } else {
+                            running && t.fan_timer_seconds == Some(secs)
+                        };
+                        let mut seg = Segment::new(label, active, send(path, DeviceAction::RunFan(secs)));
+                        seg.disabled = busy;
+                        seg
+                    })
+                    .collect();
+                let fan_label = if running && t.fan_timer_seconds.is_none() { "Fan (on)" } else { "Fan" };
+                let picker = segmented(k, format!("thermo-fan-{path}"), &format!("{name} fan timer"), opts, true);
+                if k.narrow {
+                    body = body.child(
+                        col().w_full().gap(4.0)
+                            .child(text(fan_label).font(ty_label()).color(k.c.text_muted))
+                            .child(picker),
+                    );
+                } else {
+                    body = body.child(labeled(k, fan_label, picker));
+                }
             }
-            if !extras.children.is_empty() {
-                body = body.child(extras);
+            if let Some(eco) = t.eco {
+                body = body.child(labeled(k, "Eco", button(k, dark, format!("thermo-eco-{path}"),
+                    if eco { "Turn off" } else { "Turn on" }, eco, busy, send(path, DeviceAction::SetEco(!eco)))));
             }
             if wide_row {
                 body = body.justify_center().gap(16.0);

@@ -1,89 +1,39 @@
-//! Reading history, with a local preview until the time scale is released.
+//! Reading history with segmented time-range buttons.
 use super::{
     Kit,
-    controls_devices::{strip, ty_label, ty_value},
-    scale::{Scale, ticks},
+    controls_devices::{Segment, segmented, strip, ty_label, ty_value},
     surface,
 };
 use crate::devices::{
     format,
-    history::{Chart, DEFAULT_WINDOW, HistoryWindow, WINDOWS, default_window},
+    history::{Chart, HistoryWindow, default_window, is_summable, is_zero_based, windows_for},
     model::Detail,
 };
 use crate::protocol::ThingRecord;
 use crate::state::{Msg, State, dispatch};
-use rune::{Drag, El, Haptic, Key, KeyEvent, Phase, Tx, col, el, row, text};
+use rune::{El, Haptic, col, el, row, text};
 
-fn range_slider(k: &Kit, path: &str, window: HistoryWindow) -> El {
-    let scale = Scale::new(k);
-    let narrow = k.narrow;
-    let last = WINDOWS.len() - 1;
-    let index = WINDOWS.iter().position(|w| *w == window).unwrap();
-    let pos = index as f32 / last as f32;
-    let drag_path = path.to_owned();
-    let key_path = path.to_owned();
-    let fill = surface::style_slider_fill(el(), k.c.icon_muted, surface::R_SEGMENT, k.dark);
-    let rail = scale.rail().child(scale.band(k, 0.0, pos, fill)).child(scale.thumb(
-        k,
-        pos,
-        None,
-        el().a11y_hidden(),
-    ));
-    let slider = scale
-        .track(k)
-        .key(format!("history-range-{path}"))
-        .role("slider")
-        .label("Time range")
-        .description(window.label)
-        .focusable(true)
-        .child(rail)
-        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-            let next = match ev.key {
-                Key::Left | Key::Down => index.saturating_sub(1),
-                Key::Right | Key::Up => (index + 1).min(last),
-                _ => return false,
-            };
-            if next != index {
-                dispatch(s, Msg::SelectHistory { path: key_path.clone(), window: WINDOWS[next] }, tx);
-            }
-            true
-        })
-        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
-            if d.cancelled() || s.showing_stale_state() {
-                s.devices.history_drag = None;
-                return;
-            }
-            let claimed = scale.claimed(d, tx);
-            if !claimed && (d.phase != Phase::Up || narrow) {
-                return;
-            }
-            let next = (scale.position(d.x, d.w) * last as f32).round() as usize;
-            if d.phase == Phase::Up {
-                s.devices.history_drag = None;
-                let fallback = s.things.iter().find(|t| t.primary_path == drag_path).map_or(DEFAULT_WINDOW, default_window);
-                if s.statistics.get(&drag_path).map_or(fallback, |h| h.window) != WINDOWS[next] {
-                    tx.haptic(Haptic::Selection);
-                    dispatch(s, Msg::SelectHistory { path: drag_path.clone(), window: WINDOWS[next] }, tx);
-                }
-            } else if s.devices.history_drag.as_ref().is_none_or(|(_, i)| *i != next) {
+fn range_picker(k: &Kit, path: &str, windows: &'static [HistoryWindow], selected: HistoryWindow) -> El {
+    let options = windows
+        .iter()
+        .map(|&w| {
+            let path = path.to_owned();
+            Segment::new(w.short, w == selected, move |s, tx| {
                 tx.haptic(Haptic::Selection);
-                tx.instant();
-                s.devices.history_drag = Some((drag_path.clone(), next));
-            }
-        });
-    col()
-        .w_full()
-        .child(slider)
-        .child(ticks(k, [WINDOWS[0].short.to_owned(), WINDOWS[last].short.to_owned()]))
+                dispatch(s, Msg::SelectHistory { path: path.clone(), window: w }, tx);
+            })
+        })
+        .collect();
+    segmented(k, format!("history-range-{path}"), "Time range", options, true)
 }
 
 pub(super) fn history_strip(s: &State, k: &Kit, thing: &ThingRecord, detail: &Detail, split: bool) -> El {
     let path = &thing.primary_path;
+    let windows = windows_for(thing);
     let history = s.statistics.get(path).filter(|h| h.device_id == thing.thing_id.id);
     let chart = history.and_then(|h| h.chart.as_ref());
     let selected = history.map_or_else(|| default_window(thing), |h| h.window);
-    let window =
-        s.devices.history_drag.as_ref().filter(|(p, _)| p == path).map_or(selected, |(_, i)| WINDOWS[*i]);
+    let window = selected;
     let metric = chart.map(|c| c.metric.as_str()).or_else(|| history.and_then(|h| h.metric));
     let label = match metric {
         Some("current_temp" | "current_celsius" | "celsius") => "Temperature".to_owned(),
@@ -123,8 +73,14 @@ pub(super) fn history_strip(s: &State, k: &Kit, thing: &ThingRecord, detail: &De
     let frame =
         surface::style_segment_track(el().w_full().h(height).center(), k.dark).radius(surface::R_INNER);
     if let Some(chart) = chart {
-        let (bars, footer) = plot(k, chart, s.devices.unit, path, detail, height - 16.0);
-        body = body.child(frame.px(8.0).child(bars)).child(footer);
+        let is_co2 = thing.schemas_emitted.iter().any(|schema| schema == "co2@1");
+        let (bars, footer) = plot(k, chart, s.devices.unit, path, detail, is_co2, height - 16.0);
+        let guide = el()
+            .pin(Some(8.0), Some(height / 2.0), Some(8.0), None)
+            .h(1.0)
+            .fill(surface::hairline(k.dark))
+            .a11y_hidden();
+        body = body.child(frame.px(8.0).child(guide).child(bars)).child(footer);
     } else {
         let message =
             if history.is_some_and(|h| h.loading) { "Loading history…" } else { "No history available" };
@@ -171,7 +127,17 @@ pub(super) fn history_strip(s: &State, k: &Kit, thing: &ThingRecord, detail: &De
                 })),
         );
     }
-    body.child(range_slider(k, path, window))
+    body.child(range_picker(k, path, windows, window))
+}
+
+fn co2_color(ppm: f64, dark: bool) -> rune::Color {
+    if ppm < 800.0 {
+        surface::sage(dark)
+    } else if ppm <= 1200.0 {
+        surface::amber(dark)
+    } else {
+        surface::crimson(dark)
+    }
 }
 
 fn plot(
@@ -180,10 +146,11 @@ fn plot(
     unit: format::TempUnit,
     path: &str,
     detail: &Detail,
+    is_co2: bool,
     height: f32,
 ) -> (El, El) {
-    let summary = chart_summary(chart, unit);
-    let floor = if chart.total.is_some() { 0.0 } else { chart.low };
+    let summary = chart_summary(chart, unit, is_co2);
+    let floor = if chart.total.is_some() || is_zero_based(&chart.metric) { 0.0 } else { chart.low };
     let span = chart.high - floor;
     let gap = match chart.values.len() {
         0..=36 => 3.0,
@@ -199,13 +166,24 @@ fn plot(
         .gap(gap);
     let cool = surface::climate_ink(Some("cool"), k.dark, k.c.text_muted);
     let heat = surface::climate_ink(Some("heat"), k.dark, k.c.text_muted);
-    let legend = match detail {
-        Detail::Thermostat(t) => match t.action.as_deref() {
-            Some("Heating") => Some(("Heating", heat)),
-            Some("Cooling") => Some(("Cooling", cool)),
+    let legend = if chart.metric == "solar_kwh" {
+        Some(("Solar", surface::amber(k.dark)))
+    } else if chart.metric == "grid_export_kwh" || chart.metric == "self_consumed_kwh" {
+        Some(("Export", surface::sage(k.dark)))
+    } else if is_co2 && chart.metric == "level" {
+        chart.values.iter().rev().flatten().next().copied().map(|ppm| {
+            let label = if ppm < 800.0 { "Good" } else if ppm <= 1200.0 { "Fair" } else { "Poor" };
+            (label, co2_color(ppm, k.dark))
+        })
+    } else {
+        match detail {
+            Detail::Thermostat(t) => match t.action.as_deref() {
+                Some("Heating") => Some(("Heating", heat)),
+                Some("Cooling") => Some(("Cooling", cool)),
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
+        }
     };
     for value in &chart.values {
         let mut slot = col().h(height).flex_basis(0.0).grow(1.0).min_w(0.0).justify_end().a11y_hidden();
@@ -219,6 +197,10 @@ fn plot(
             };
             let color = if chart.metric == "solar_kwh" {
                 surface::amber(k.dark)
+            } else if chart.metric == "grid_export_kwh" || chart.metric == "self_consumed_kwh" {
+                surface::sage(k.dark)
+            } else if is_co2 && chart.metric == "level" {
+                co2_color(*n, k.dark)
             } else {
                 match detail {
                     Detail::Thermostat(t) if t.range.is_some_and(|(h, _)| *n < h) => heat,
@@ -235,7 +217,7 @@ fn plot(
             .w_full()
             .center_y()
             .flex_wrap()
-            .gap(12.0)
+            .gap(8.0)
             .children(summary.into_iter().map(|item| {
                 text(item).font(ty_label().features("'tnum' 1")).color(k.c.text_muted).a11y_hidden()
             }))
@@ -251,18 +233,32 @@ fn plot(
     (bars, footer)
 }
 
-fn chart_summary(chart: &Chart, unit: format::TempUnit) -> Vec<String> {
+fn chart_summary(chart: &Chart, unit: format::TempUnit, is_co2: bool) -> Vec<String> {
     let number = |n| match chart.metric.as_str() {
         "celsius" | "current_celsius" | "current_temp" => format::temp(n, unit),
         "percent" => format::percent(n),
         "watts" | "power_watts" => format::power(n),
         "lux" => format::lux(n),
         "ppm" => format::ppm(n),
-        "kwh" | "energy_kwh" | "solar_kwh" | "consumption_kwh" | "grid_export_kwh" | "grid_import_kwh" => {
-            format!("{n:.2} kWh")
-        }
+        "level" if is_co2 => format::ppm(n),
+        "level" => format::percent(n),
+        m if is_summable(m) => format!("{n:.1} kWh"),
         _ => format!("{n:.2}"),
     };
+    if is_summable(&chart.metric) {
+        let mut summary = Vec::new();
+        let count = chart.values.iter().flatten().count();
+        if count > 0
+            && let Some(total) = chart.total
+        {
+            summary.push(format!("Avg {}", number(total / count as f64)));
+        }
+        summary.push(format!("Peak {}", number(chart.high)));
+        if let Some(total) = chart.total {
+            summary.push(format!("Total {}", number(total)));
+        }
+        return summary;
+    }
     let mut summary = vec![format!("Min {}", number(chart.low)), format!("Max {}", number(chart.high))];
     if let Some(total) = chart.total {
         summary.push(format!("Total {}", number(total)));

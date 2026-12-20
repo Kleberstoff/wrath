@@ -175,7 +175,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         .flatten()
         .collect();
         if !notices.is_empty() {
-            body = body.child(col().w_full().gap(6.0).children(notices));
+            body = body.child(row().w_full().flex_wrap().gap(8.0).children(notices));
         }
     }
 
@@ -306,19 +306,19 @@ fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
 }
 
 fn home_notice(k: &Kit, dark: bool, key: &str, message: &str, action: &str) -> El {
-    let face = surface::style_control_outset(el().h(k.ctrl_h()).min_w(72.0).px(12.0).center(), false, dark)
+    let face = surface::style_control_outset(el().h(26.0).px(10.0).center(), false, dark)
+        .radius(surface::R_SEGMENT)
         .child(text(action).font(k.ty.text_xsmall_medium).color(k.c.text_base).nowrap().a11y_hidden());
     surface::style_card(row(), dark, surface::R_INNER)
         .key(key)
         .role("button")
         .label(format!("{message}. {action}"))
         .focusable(true)
-        .w_full()
-        .pl(16.0).pr(8.0).py(6.0).gap(8.0).center_y()
+        .pl(12.0).pr(6.0).py(5.0).gap(10.0).center_y()
         .hover(k.c.hover).press(k.c.pressed)
         .child(surface::warning_dot(dark))
         .child(text(message).font(k.ty.text_xsmall).color(k.c.text_muted)
-            .min_w(0.0).grow(1.0).wrap().a11y_hidden())
+            .shrink().truncate().a11y_hidden())
         .child(face)
 }
 
@@ -588,6 +588,42 @@ fn room_section(
         }
         grid = flush_tiles(grid, &mut pending_tiles);
         grid
+    } else if wide_row {
+        // Pair collapsed rows into a 2-column grid so the eye never crosses a 900 pt void
+        // between a device name and its control; expanded rows span full width for 2-col details.
+        let mut stack = col().key(format!("room-card-{prefix}")).w_full().gap(10.0);
+        let mut pending: Vec<&ThingRecord> = Vec::new();
+        let flush = |mut out: El, batch: &mut Vec<&ThingRecord>| -> El {
+            for pair in batch.chunks(2) {
+                let mut r = row().w_full().gap(10.0);
+                for thing in pair {
+                    let card = surface::style_card(col().flex_basis(0.0).grow(1.0).min_w(0.0), dark, surface::R_PAGE)
+                        .child(device_row(s, k, dark, thing, false, None, None));
+                    r = r.child(card);
+                }
+                if pair.len() == 1 {
+                    r = r.child(el().flex_basis(0.0).grow(1.0).min_w(0.0));
+                }
+                out = out.child(r);
+            }
+            batch.clear();
+            out
+        };
+        for thing in items {
+            let path = thing.primary_path.as_str();
+            let needs_full = s.devices.expanded.contains(path)
+                || linked::needs_attention(s, path)
+                || s.devices.keypad.as_ref().is_some_and(|kp| kp.path == path);
+            if needs_full {
+                stack = flush(stack, &mut pending);
+                let card = surface::style_card(col().w_full(), dark, surface::R_PAGE)
+                    .child(device_row(s, k, dark, thing, true, None, None));
+                stack = stack.child(card);
+            } else {
+                pending.push(*thing);
+            }
+        }
+        flush(stack, &mut pending)
     } else {
         let mut card = surface::style_card(
             col().key(format!("room-card-{prefix}")).w_full(),
@@ -596,7 +632,7 @@ fn room_section(
         );
 
         for (idx, thing) in items.iter().enumerate() {
-            card = card.child(device_row(s, k, dark, thing, wide_row, None, None));
+            card = card.child(device_row(s, k, dark, thing, false, None, None));
             if idx + 1 < items.len() {
                 card = card.child(
                     el().key(format!("room-sep-{}", thing.thing_id.id))
@@ -1097,6 +1133,10 @@ fn device_badge(
             .is_some_and(|st| st.eq_ignore_ascii_case("open") || st.eq_ignore_ascii_case("opening"))
             || position.is_some_and(|p| p > 0.2);
         if is_open { &surface::ICON_DOOR_OPEN } else { &surface::ICON_DOOR }
+    } else if s.latest_value(path, "energy_daily@1").is_some_and(|v| v.get("solar_kwh").is_some()) {
+        &surface::ICON_SUN
+    } else if s.latest_value(path, "energy_daily@1").is_some() {
+        &surface::ICON_BOLT
     } else {
         surface::device_icon(kind, shown)
     };
@@ -1138,7 +1178,7 @@ fn tile_inline_slider(
     } else {
         cap.radius(5.5)
             .continuous_corners()
-            .fill(if dark { surface::srgb(108, 114, 126) } else { surface::srgb(238, 237, 232) })
+            .fill(if dark { surface::srgba(255, 255, 255, 0.38) } else { surface::srgba(0, 0, 0, 0.24) })
     };
     span = span.child(thumb);
     let groove = surface::style_slider_track(row().w_full().h(bar_h).a11y_hidden(), bar_h / 2.0, dark)
@@ -1189,7 +1229,16 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
     let more_path = path.clone();
     let next_on = !active;
 
-    let palette = surface::device_palette(view.kind, active, intensity, climate_mode.as_deref(), dark);
+    let sensor_vis = (!has_slider).then(|| super::gauges::sensor_visual(s, k, thing, &view)).flatten();
+    let mut palette = surface::device_palette(view.kind, active, intensity, climate_mode.as_deref(), dark);
+    if let Some(vis) = &sensor_vis {
+        palette.badge = vis.badge;
+        palette.ink = vis.ink;
+    }
+    let has_sensor_vis = sensor_vis.is_some();
+    let metric = sensor_vis.as_ref().and_then(|v| v.metric.clone()).or(metric);
+    let short_label = sensor_vis.as_ref().and_then(|v| v.subtitle.clone()).unwrap_or(short_label);
+    let subtitle_accent = sensor_vis.as_ref().and_then(|v| v.subtitle_color);
     let badge = device_badge(s, path, &full_name, view.kind, palette, active.then_some(level.unwrap_or(0.66)), dark);
     let pending = s.devices.pending_label(path);
     let status = pending.as_deref().unwrap_or(&raw_status);
@@ -1221,7 +1270,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
         more_btn = more_btn.child(
             text(val)
                 .font(ty_metric().features("'tnum' 1"))
-                .color(surface::climate_ink(climate_mode.as_deref(), dark, if active { k.c.text_base } else { k.c.text_muted }))
+                .color(surface::climate_ink(climate_mode.as_deref(), dark, if active || has_sensor_vis { k.c.text_base } else { k.c.text_muted }))
                 .nowrap()
                 .a11y_hidden(),
         );
@@ -1263,7 +1312,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
             text(pending.as_deref().unwrap_or(&short_label))
                 .key(format!("device-subtitle-{path}"))
                 .font(k.ty.text_xsmall.features("'tnum' 1"))
-                .color(surface::climate_ink(climate_mode.as_deref(), dark, k.c.text_muted))
+                .color(subtitle_accent.unwrap_or_else(|| surface::climate_ink(climate_mode.as_deref(), dark, k.c.text_muted)))
                 .truncate()
                 .shrink(),
         );
@@ -1305,13 +1354,15 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
         .child(labels);
 
     let slider_expanded = s.devices.active_slider.as_deref() == Some(path.as_str());
+    let sensor_meter = sensor_vis.and_then(|v| v.meter);
+    let has_meter = sensor_meter.is_some();
     let mut tile_inner = col()
         .w_full()
         .h(110.0)
         .px(if k.compact_phone { 12.0 } else { 14.0 })
         .pt(12.0)
         // Match the title baseline beside the fader by reserving its hit area minus the subtitle.
-        .pb(if has_slider { 0.0 } else { surface::H_TOUCH - 19.0 })
+        .pb(if has_slider { 0.0 } else if has_meter { 12.0 } else { surface::H_TOUCH - 19.0 })
         .child(upper);
     if has_slider {
         tile_inner = tile_inner.child(tile_inline_slider(
@@ -1323,6 +1374,8 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
             level.unwrap_or(if active { 1.0 } else { 0.0 }),
             dark,
         ));
+    } else if let Some(meter) = sensor_meter {
+        tile_inner = tile_inner.child(el().w_full().pt(8.0).child(meter));
     }
 
     let tile_body = surface::tactile_press(
@@ -1497,7 +1550,7 @@ fn device_row(
         (
             row().center_y().gap(if view.operable() { 14.0 } else { 0.0 }),
             col().grow(1.0).min_w(0.0),
-            row().max_w(control_slot_w).min_w(0.0),
+            row().max_w(control_slot_w.max(216.0)).min_w(0.0),
         )
     };
     let (row_active, row_climate) = device_is_active(s, thing, &view);
@@ -1510,7 +1563,11 @@ fn device_row(
     };
     let row_raw = subtitle.as_deref().unwrap_or("");
     let row_level = device_level(s, thing, view.kind, row_active, row_raw);
-    let palette = surface::device_palette(view.kind, row_active, row_level.unwrap_or(0.9), row_climate.as_deref(), dark);
+    let mut palette = surface::device_palette(view.kind, row_active, row_level.unwrap_or(0.9), row_climate.as_deref(), dark);
+    if let Some(vis) = super::gauges::sensor_visual(s, k, thing, &view) {
+        palette.badge = vis.badge;
+        palette.ink = vis.ink;
+    }
     let mut row_badge = device_badge(s, path, &shown, view.kind, palette, row_active.then_some(row_level.unwrap_or(0.66)), dark);
     if k.narrow && view.kind == DeviceKind::Light && !stale && view.operable() && accepts_schema(thing, "switch") {
         row_badge = linked::toggle(row_badge, path, &name, row_active);
@@ -1595,6 +1652,11 @@ fn device_row(
             main.key(format!("device-row-main-{path}"))
                 .w_full()
                 .min_h(if k.narrow { 58.0 } else { 66.0 })
+                .hover(if !k.narrow {
+                    if dark { surface::srgba(255, 255, 255, 0.025) } else { surface::srgba(0, 0, 0, 0.018) }
+                } else {
+                    rune::Color::TRANSPARENT
+                })
                 .px(16.0)
                 .pt(if k.narrow && confirm.is_some() { 7.0 } else { 11.0 })
                 .pb(if k.narrow && confirm.is_some() { 7.0 } else if stacked && expanded { 8.0 } else { 11.0 })
