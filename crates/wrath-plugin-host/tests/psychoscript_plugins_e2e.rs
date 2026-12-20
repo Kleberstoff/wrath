@@ -4753,6 +4753,50 @@ async fn bundled_bambu_merges_readings_and_sparse_tray_updates() {
 }
 
 #[tokio::test]
+async fn bundled_bambu_mounts_only_reported_ams_sensors_and_removes_disconnected_units() {
+    let source = script_source("bambu")
+        + r#"
+    const reports = [
+      {gcode_state:"IDLE",ams:{ams_exist_bits:"5",ams:[
+        {id:"2",temp:"26.9",humidity:"2",humidity_raw:"32"},
+        {id:"0",temp:"25.5",humidity:"3"},
+        {id:"1",temp:"30",humidity_raw:"44"}
+      ]}},
+      {ams:{ams:[{id:"2",humidity_raw:"0"}]}},
+      {ams:{ams_exist_bits:"4"},lights_report:[{node:"chamber_light",mode:"off"}]}
+    ];
+    ctx.stream={open:async()=>{},write:async()=>{},read:async()=>{
+      if(reports.length) return {print:reports.shift()};
+      await ctx.clock.sleep(1000);return null;
+    }};
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("bambu", &[]),
+        json!({"devices":[{"host":"127.0.0.1","serial":"01SN","name":"Printer"}]}),
+    )
+    .await;
+    let temp = first_fact(&hub, "/bambu/01sn/ams-2-temperature", "temperature@1").await;
+    assert_eq!(temp["celsius"], 26.9);
+    for expected in [32, 0] {
+        let rh = first_fact(&hub, "/bambu/01sn/ams-2-humidity", "humidity@1").await;
+        assert_eq!(rh["percent"], expected);
+    }
+    let removed = first_fact(&hub, "/bambu/01sn/ams-0-temperature", "temperature@1").await;
+    assert_eq!(removed["celsius"], 25.5);
+    first_fact(&hub, "/bambu/01sn/chamber-light", "switch@1").await;
+    let mounted = |leaf: &str| {
+        let path = wrath_core::Path::new(format!("/bambu/01sn/{leaf}")).unwrap();
+        hub.bus().paths().resolve(&path).is_some()
+    };
+    assert!(!mounted("ams-0-temperature"));
+    assert!(!mounted("ams-1-temperature"));
+    assert!(mounted("ams-2-humidity"));
+    assert!(mounted("ams-2-temperature"));
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn bundled_ev_checks_limits_and_normalizes_meter_units() {
     let source = script_source("ev")
         + r#"

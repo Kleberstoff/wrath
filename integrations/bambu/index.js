@@ -4,7 +4,7 @@ export const spec = {
   summary: "Follow print jobs and control printers in LAN mode.",
   capabilities: { tcp: { port: 8883, raw: true, secret: "access_code" } },
   discovery: { targetsField: "devices" },
-  profiles: { printer: ["printer3d"], sensor: ["temperature"], light: ["switch"] },
+  profiles: { printer: ["printer3d"], sensor: ["temperature"], humidity: ["humidity"], light: ["switch"] },
   fields: [
     { key: "devices", label: "Printers", help: "Turn on LAN mode. The hub saves the certificate each printer shows when you add it.", kind: "group", required: true, items: [
       { key: "name", label: "Name", kind: "text", required: true },
@@ -95,6 +95,35 @@ function updateAms(next, ams, active) {
   next.ams.sort((a, b) => a.unit - b.unit || a.slot - b.slot);
 }
 
+async function publishAmsClimate(ctx, base, name, mounted, ams) {
+  const present = mask(ams.ams_exist_bits);
+  if (present !== undefined) {
+    for (const [id, unit] of mounted) {
+      if (present & (1 << unit)) continue;
+      await ctx.bus.unmount(id);
+      mounted.delete(id);
+    }
+  }
+  if (!Array.isArray(ams.ams)) return;
+  for (const [index, a] of ams.ams.slice(0, 4).entries()) {
+    if (!a || typeof a !== "object") continue;
+    const unit = integer(a.id ?? index, 0, 3);
+    if (unit === undefined || (present !== undefined && !(present & (1 << unit)))) continue;
+    // humidity is a level from 1 to 5. Only humidity_raw is relative humidity.
+    const celsius = number(a.temp), percent = integer(a.humidity_raw, 0, 100);
+    for (const [kind, value] of [["temperature", celsius], ["humidity", percent]]) {
+      if (value === undefined || (kind === "temperature" && !temperature(value))) continue;
+      const id = base + "ams-" + unit + "-" + kind;
+      if (!mounted.has(id)) {
+        const profile = kind === "temperature" ? "sensor" : "humidity";
+        await ctx.bus.mount({ id, name: name + " AMS " + (unit + 1) + " " + kind, profile });
+        mounted.set(id, unit);
+      }
+      await ctx.bus.emit(id, kind, kind === "temperature" ? { celsius, unit: "C" } : { percent });
+    }
+  }
+}
+
 const fans = [["cooling_fan_speed", "part_fan_percent"], ["big_fan1_speed", "aux_fan_percent"],
   ["big_fan2_speed", "chamber_fan_percent"], ["heatbreak_fan_speed", "heatbreak_fan_percent"]];
 
@@ -160,6 +189,7 @@ export async function run(ctx) {
   await ctx.bus.mount({ id: job, name, profile: "printer" });
   await ctx.bus.mount({ id: light, profile: "light" });
   for (const key of ["nozzle", "bed", "chamber"]) await ctx.bus.mount({ id: base + key + "-temperature", profile: "sensor" });
+  const climateSensors = new Map();
   let sequence = 0, failures = 0;
   while (true) {
     let current = {}, activeTray;
@@ -184,6 +214,7 @@ export async function run(ctx) {
             const celsius = key === "chamber" ? chamberTemperature(report) : number(report[key + "_temper"]);
             if (temperature(celsius)) await ctx.bus.emit(base + key + "-temperature", "temperature", { celsius, unit: "C" });
           }
+          if (report.ams) await publishAmsClimate(ctx, base, name, climateSensors, report.ams);
           const mode = Array.isArray(report.lights_report)
             ? report.lights_report.find(l => l?.node === "chamber_light")?.mode : undefined;
           if (mode === "on" || mode === "off") await ctx.bus.emit(light, "switch", { on: mode === "on" });
