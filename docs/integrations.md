@@ -1646,7 +1646,8 @@ another device** for each one after the first. The configuration file below is t
 under network settings), saved in the vault.
 
 **Devices that appear:** the printer with job progress, temperatures, the chamber light and
-pause, resume and stop.
+pause, resume and stop. When reported, printer details include layer counts, speed, fans,
+nozzle size, temperature targets, errors and filament use per AMS slot, including the active slot.
 
 ```toml
 [bambu]

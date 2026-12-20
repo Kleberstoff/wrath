@@ -4658,8 +4658,12 @@ async fn bundled_bambu_requests_full_report_and_merges_deltas() {
         + r#"
     let step=0;
     ctx.stream={ open:async()=>{},write:async p=>{if(p.pushing.command==="pushall" && p.pushing.sequence_id==="1") step=1;},
-      read:async()=>{if(step===1){step++;return {print:{gcode_state:"RUNNING",mc_percent:12}};}
+      read:async()=>{if(step===1){step++;return {print:{gcode_state:"RUNNING",mc_percent:12,device:{ctc:{info:{temp:36}}}}};}
         if(step===2){step++;return {print:{bed_temper:41,layer_num:7}};}
+        if(step===3){step++;return {print:{device:{ctc:{info:{temp:null}}}}};}
+        if(step===4){step++;return {print:{chamber_temper:0,device:{ctc:{info:{temp:(50 << 16) | 37}}}}};}
+        if(step===5){step++;return {print:{chamber_temper:38}};}
+        if(step===6){step++;return {print:{device:{ctc:{info:{temp:65535}}},chamber_temper:"39.5"}};}
         await ctx.clock.sleep(1000);return null;}};
     "#;
     let hub = mount_script(
@@ -4675,6 +4679,76 @@ async fn bundled_bambu_requests_full_report_and_merges_deltas() {
     let job = first_fact(&hub, "/bambu/01sn/printer", "printer3d@1").await;
     assert_eq!(job["state"], "printing");
     assert_eq!(job["progress_percent"], 12);
+    for expected in [36, 37, 38] {
+        let reading = first_fact(&hub, "/bambu/01sn/chamber-temperature", "temperature@1").await;
+        assert_eq!(reading["celsius"], expected);
+    }
+    let fallback = first_fact(&hub, "/bambu/01sn/chamber-temperature", "temperature@1").await;
+    assert_eq!(fallback["celsius"], 39.5);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_bambu_merges_readings_and_sparse_tray_updates() {
+    let source = script_source("bambu")
+        + r#"
+    const reports = [
+      {gcode_state:"RUNNING",mc_percent:1,mc_remaining_time:70,stg_cur:2,print_type:"cloud",
+       "3D":{layer_num:2,total_layer_num:200},spd_lvl:2,spd_mag:100,
+       nozzle_temper:218,nozzle_target_temper:220,bed_target_temper:60,
+       nozzle_type:"HX01",nozzle_diameter:"0.4",wifi_signal:"-48dBm",
+       cooling_fan_speed:"7",big_fan1_speed:"0",big_fan2_speed:"10",heatbreak_fan_speed:"15",
+       sdcard:true,ipcam:{timelapse:"enable",rtsp_url:"private"},gcode_file:"private",
+       print_error:46,hms:[{attr:1,code:2}],
+       ams:{tray_now:"6",ams_exist_bits:"2",tray_exist_bits:"50",ams:[{id:"1",temp:"26.9",humidity:"2",humidity_raw:"32",
+         tray:[{id:"2",tray_type:"PLA",tray_color:"FF8800FF",remain:73,tag_uid:"private"},
+               {id:"0",tray_type:"PETG",remain:-1}]}]}},
+      {layer_num:3,print_error:0,hms:[],wifi_signal:"",cooling_fan_speed:"16",big_fan1_speed:false,lights_report:{},
+       ams:{ams:[{id:"1",tray:[{id:"2",remain:9}]}]}},
+      {ams:{tray_now:"4",ams:[]}},
+      {ams:{tray_now:"255",ams:[{id:"1",tray:[{id:"2",tray_type:""}]}]}},
+      {ams:{tray_exist_bits:"0"},sdcard:false,ipcam:{timelapse:"disable"}}
+    ];
+    ctx.stream={open:async()=>{},write:async()=>{},read:async()=>{
+      if(reports.length) return {print:reports.shift()};
+      await ctx.clock.sleep(1000);return null;
+    }};
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("bambu", &[]),
+        json!({"devices":[{"host":"127.0.0.1","serial":"01SN","name":"Printer"}]}),
+    )
+    .await;
+    let path = "/bambu/01sn/printer";
+    let job = first_fact(&hub, path, "printer3d@1").await;
+    assert_eq!(job, json!({
+        "state":"printing","progress_percent":1,"remaining_minutes":70,
+        "layer":2,"total_layers":200,"speed":"standard","speed_percent":100,
+        "nozzle_target_celsius":220,"bed_target_celsius":60,"nozzle_type":"HX01",
+        "nozzle_diameter_mm":0.4,"sd_card_present":true,"timelapse_enabled":true,
+        "part_fan_percent":47,"aux_fan_percent":0,"chamber_fan_percent":67,"heatbreak_fan_percent":100,
+        "has_print_error":true,"hms_errors":[{"attr":1,"code":2}],
+        "ams":[{"unit":1,"slot":0,"filament":"PETG","active":false},
+               {"unit":1,"slot":2,"filament":"PLA","color":"FF8800FF","remaining_percent":73,"low":false,"active":true}]
+    }));
+    let delta = first_fact(&hub, path, "printer3d@1").await;
+    assert_eq!(delta["layer"], 3);
+    assert_eq!(delta["part_fan_percent"], 47);
+    assert_eq!(delta["ams"][0], job["ams"][0]);
+    assert_eq!(delta["ams"][1]["remaining_percent"], 9);
+    assert_eq!(delta["ams"][1]["low"], true);
+    assert_eq!(delta["has_print_error"], false);
+    assert_eq!(delta["hms_errors"], json!([]));
+    let switched = first_fact(&hub, path, "printer3d@1").await;
+    assert_eq!(switched["ams"][0]["active"], true);
+    assert_eq!(switched["ams"][1]["active"], false);
+    let removed = first_fact(&hub, path, "printer3d@1").await;
+    assert_eq!(removed["ams"], json!([job["ams"][0]]));
+    let unloaded = first_fact(&hub, path, "printer3d@1").await;
+    assert_eq!(unloaded["ams"], json!([]));
+    assert_eq!(unloaded["sd_card_present"], false);
+    assert_eq!(unloaded["timelapse_enabled"], false);
     hub.shutdown();
 }
 
