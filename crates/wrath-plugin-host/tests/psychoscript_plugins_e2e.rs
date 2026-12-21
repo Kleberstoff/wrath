@@ -4664,6 +4664,9 @@ async fn bundled_bambu_requests_full_report_and_merges_deltas() {
         if(step===4){step++;return {print:{chamber_temper:0,device:{ctc:{info:{temp:(50 << 16) | 37}}}}};}
         if(step===5){step++;return {print:{chamber_temper:38}};}
         if(step===6){step++;return {print:{device:{ctc:{info:{temp:65535}}},chamber_temper:"39.5"}};}
+        if(step===7){step++;return {print:{device:{ctc:{info:{temp:0}}},chamber_temper:36}};}
+        if(step===8){step++;return {print:{device:{ctc:{info:{temp:(50 << 16)}}},chamber_temper:35}};}
+        if(step===9){step++;return {print:{device:{ctc:{info:{temp:0}}}}};}
         await ctx.clock.sleep(1000);return null;}};
     "#;
     let hub = mount_script(
@@ -4685,6 +4688,10 @@ async fn bundled_bambu_requests_full_report_and_merges_deltas() {
     }
     let fallback = first_fact(&hub, "/bambu/01sn/chamber-temperature", "temperature@1").await;
     assert_eq!(fallback["celsius"], 39.5);
+    for expected in [36, 35, 0] {
+        let reading = first_fact(&hub, "/bambu/01sn/chamber-temperature", "temperature@1").await;
+        assert_eq!(reading["celsius"], expected);
+    }
     hub.shutdown();
 }
 
@@ -4762,12 +4769,18 @@ async fn bundled_bambu_mounts_only_reported_ams_sensors_and_removes_disconnected
         {id:"0",temp:"25.5",humidity:"3"},
         {id:"1",temp:"30",humidity_raw:"44"}
       ]}},
-      {ams:{ams:[{id:"2",humidity_raw:"0"}]}},
-      {ams:{ams_exist_bits:"4"},lights_report:[{node:"chamber_light",mode:"off"}]}
+      {ams:{ams:[{id:"1",temp:"31",humidity_raw:"45"},{id:"2",humidity_raw:"0"}]}},
+      {ams:{ams_exist_bits:"4"},lights_report:[{node:"chamber_light",mode:"off"}]},
+      {__drop:true},
+      {gcode_state:"IDLE",ams:{ams_exist_bits:"4",ams:[{id:"2",temp:"27.0"}]}}
     ];
+    const realSleep=ctx.clock.sleep; let ticks=0;
+    ctx.clock={now:()=>++ticks*1e9,sleep:realSleep};
     ctx.stream={open:async()=>{},write:async()=>{},read:async()=>{
-      if(reports.length) return {print:reports.shift()};
-      await ctx.clock.sleep(1000);return null;
+      if(!reports.length){await ctx.clock.sleep(1000);return null;}
+      const next=reports.shift();
+      if(next.__drop) throw Error("disconnect");
+      return {print:next};
     }};
     "#;
     let hub = mount_script(
@@ -4793,6 +4806,14 @@ async fn bundled_bambu_mounts_only_reported_ams_sensors_and_removes_disconnected
     assert!(!mounted("ams-1-temperature"));
     assert!(mounted("ams-2-humidity"));
     assert!(mounted("ams-2-temperature"));
+    let initial_up = first_fact(&hub, "/bambu/01sn/ams-2-temperature", "availability@1").await;
+    assert_eq!(initial_up["status"], "up");
+    let down = first_fact(&hub, "/bambu/01sn/ams-2-temperature", "availability@1").await;
+    assert_eq!(down["status"], "down");
+    let up = first_fact(&hub, "/bambu/01sn/ams-2-temperature", "availability@1").await;
+    assert_eq!(up["status"], "up");
+    let recovered = first_fact(&hub, "/bambu/01sn/ams-2-temperature", "temperature@1").await;
+    assert_eq!(recovered["celsius"], 27.0);
     hub.shutdown();
 }
 

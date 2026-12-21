@@ -25,11 +25,12 @@ function chamberTemperature(report) {
   // The controller packs current °C in the low 16 bits and target °C in the high 16.
   // https://synman.github.io/bambu-printer-manager/data-dictionary/#temperature-unpacking
   const packed = integer(report.device?.ctc?.info?.temp, 0, 0xffffffff);
+  const fallback = number(report.chamber_temper);
   if (packed !== undefined) {
     const current = packed & 0xffff;
-    if (temperature(current)) return current;
+    if (temperature(current) && (current !== 0 || fallback === undefined || fallback === 0)) return current;
   }
-  return number(report.chamber_temper);
+  return fallback;
 }
 
 // MQTT uses both numbers and decimal strings, including for fan levels and AMS readings.
@@ -49,10 +50,10 @@ function mask(value) {
   return Number.isInteger(value) && value >= 0 && value <= 0xffffffff ? value : undefined;
 }
 
-function updateAms(next, ams, active) {
-  const present = mask(ams.ams_exist_bits), occupied = mask(ams.tray_exist_bits);
+function updateAms(next, ams, active, present) {
+  const hasPresent = ams.ams_exist_bits !== undefined, occupied = mask(ams.tray_exist_bits);
   const reports = Array.isArray(ams.ams) ? ams.ams : [];
-  if (!reports.length && present === undefined && occupied === undefined && active === undefined) return;
+  if (!reports.length && !hasPresent && occupied === undefined && active === undefined) return;
   // Deltas may include only one tray. Only presence masks or explicit empty slots clear it.
   const trays = new Map((next.ams ?? []).map(t => [4 * t.unit + t.slot, t]));
   for (const [index, a] of reports.slice(0, 4).entries()) {
@@ -95,11 +96,10 @@ function updateAms(next, ams, active) {
   next.ams.sort((a, b) => a.unit - b.unit || a.slot - b.slot);
 }
 
-async function publishAmsClimate(ctx, base, name, mounted, ams) {
-  const present = mask(ams.ams_exist_bits);
+async function publishAmsClimate(ctx, base, name, mounted, ams, present) {
   if (present !== undefined) {
-    for (const [id, unit] of mounted) {
-      if (present & (1 << unit)) continue;
+    for (const [id, entry] of mounted) {
+      if (present & (1 << entry.unit)) continue;
       await ctx.bus.unmount(id);
       mounted.delete(id);
     }
@@ -114,12 +114,18 @@ async function publishAmsClimate(ctx, base, name, mounted, ams) {
     for (const [kind, value] of [["temperature", celsius], ["humidity", percent]]) {
       if (value === undefined || (kind === "temperature" && !temperature(value))) continue;
       const id = base + "ams-" + unit + "-" + kind;
-      if (!mounted.has(id)) {
+      let entry = mounted.get(id);
+      if (!entry) {
         const profile = kind === "temperature" ? "sensor" : "humidity";
         await ctx.bus.mount({ id, name: name + " AMS " + (unit + 1) + " " + kind, profile });
-        mounted.set(id, unit);
+        entry = { unit, up: false };
+        mounted.set(id, entry);
       }
       await ctx.bus.emit(id, kind, kind === "temperature" ? { celsius, unit: "C" } : { percent });
+      if (!entry.up) {
+        await ctx.bus.emit(id, "availability", { status: "up" });
+        entry.up = true;
+      }
     }
   }
 }
@@ -127,7 +133,7 @@ async function publishAmsClimate(ctx, base, name, mounted, ams) {
 const fans = [["cooling_fan_speed", "part_fan_percent"], ["big_fan1_speed", "aux_fan_percent"],
   ["big_fan2_speed", "chamber_fan_percent"], ["heatbreak_fan_speed", "heatbreak_fan_percent"]];
 
-function update(old, report, activeTray) {
+function update(old, report, activeTray, amsPresent) {
   const next = { ...old };
   const state = states.get(report.gcode_state);
   if (state) next.state = state;
@@ -159,7 +165,7 @@ function update(old, report, activeTray) {
   if (timelapse === "enable" || timelapse === "disable") next.timelapse_enabled = timelapse === "enable";
   if (Array.isArray(report.hms)) next.hms_errors = report.hms.slice(0, 32)
     .filter(h => [h?.attr, h?.code].every(n => Number.isInteger(n) && n >= 0)).map(({ attr, code }) => ({ attr, code }));
-  if (report.ams) updateAms(next, report.ams, activeTray);
+  if (report.ams) updateAms(next, report.ams, activeTray, amsPresent);
   return next;
 }
 
@@ -192,7 +198,7 @@ export async function run(ctx) {
   const climateSensors = new Map();
   let sequence = 0, failures = 0;
   while (true) {
-    let current = {}, activeTray;
+    let current = {}, activeTray, amsPresent;
     try {
       await ctx.stream.open();
       await ctx.stream.write(encode({ action: "pushall" }, null, ++sequence));
@@ -203,7 +209,9 @@ export async function run(ctx) {
           // 254 and 255 mean no AMS tray is feeding the tool.
           const tray = integer(report.ams?.tray_now, 0, 255);
           if (tray !== undefined && (tray <= 15 || tray >= 254)) activeTray = tray;
-          current = update(current, report, activeTray);
+          const nextPresent = mask(report.ams?.ams_exist_bits);
+          if (nextPresent !== undefined) amsPresent = nextPresent;
+          current = update(current, report, activeTray, amsPresent);
           if (current.state) {
             await ctx.bus.emit(job, "printer3d", current);
             await ctx.bus.emit(job, "availability", { status: "up" });
@@ -214,7 +222,7 @@ export async function run(ctx) {
             const celsius = key === "chamber" ? chamberTemperature(report) : number(report[key + "_temper"]);
             if (temperature(celsius)) await ctx.bus.emit(base + key + "-temperature", "temperature", { celsius, unit: "C" });
           }
-          if (report.ams) await publishAmsClimate(ctx, base, name, climateSensors, report.ams);
+          if (report.ams) await publishAmsClimate(ctx, base, name, climateSensors, report.ams, amsPresent);
           const mode = Array.isArray(report.lights_report)
             ? report.lights_report.find(l => l?.node === "chamber_light")?.mode : undefined;
           if (mode === "on" || mode === "off") await ctx.bus.emit(light, "switch", { on: mode === "on" });
@@ -231,6 +239,11 @@ export async function run(ctx) {
     } catch {
       await ctx.bus.emit(job, "availability", { status: "down" });
       await ctx.bus.emit(light, "availability", { status: "down" });
+      for (const [id, entry] of climateSensors) {
+        if (!entry.up) continue;
+        await ctx.bus.emit(id, "availability", { status: "down" });
+        entry.up = false;
+      }
       const retry = ctx.clock.now() + wrath.backoff(failures++);
       while (ctx.clock.now() < retry) {
         const cmd = await ctx.bus.nextCommand(Math.max(1, retry - ctx.clock.now()));
